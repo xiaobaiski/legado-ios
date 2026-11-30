@@ -143,7 +143,7 @@ public struct PageCurlReaderView: UIViewControllerRepresentable {
 
         coordinator.pendingAdoptedSentinel = nil
         if chapterChanged || layoutChanged {
-            coordinator.controllerCache.removeAll()
+            coordinator.clearControllerCache()
         }
 
         let controllers = coordinator.makeControllersFor(pageIndex: targetAligned)
@@ -182,7 +182,7 @@ extension PageCurlReaderView {
         var lastPageCount = -1
         var lastContentRevision = -1
         var lastVisualKey: ReaderPageVisualKey?
-        var controllerCache: [Int: IndexedPageHostingController] = [:]
+        private var controllerCache: [Int: IndexedPageHostingController] = [:]
         var pendingAdoptedSentinel: AdoptedSentinelTarget?
         var isTransitioning = false
         private var lastChapterRequestAt: Date = .distantPast
@@ -191,12 +191,17 @@ extension PageCurlReaderView {
             self.parent = parent
         }
 
+        func clearControllerCache() {
+            controllerCache.removeAll()
+        }
+
         func adoptSentinelIfNeeded(
             on controller: UIPageViewController,
             chapterIndex: Int,
             targetAligned: Int,
             visualKey: ReaderPageVisualKey) -> Bool {
             guard lastRenderedChapter != chapterIndex,
+                  lastVisualKey == visualKey,
                   let adopted = pendingAdoptedSentinel,
                   adopted.chapter == chapterIndex,
                   adopted.pageIndex == targetAligned,

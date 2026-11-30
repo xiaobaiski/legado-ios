@@ -219,7 +219,6 @@ private extension ReaderViewModel {
             break
         }
     }
-
 }
 
 extension ReaderViewModel {
@@ -239,7 +238,6 @@ extension ReaderViewModel {
         let hasRealBounds = state.screenBounds.width > 50
         let defaultBounds = CGRect(x: 0, y: 0, width: 393, height: 852)
         let layoutBounds = hasRealBounds ? state.screenBounds : defaultBounds
-        let engine = textLayoutEngine
         let cacheKey = makeCacheKey(
             chapterIndex: chapterIndex,
             chapterUrl: chapter.url,
@@ -268,42 +266,58 @@ extension ReaderViewModel {
             $0.currentChapterIndex = chapterIndex
         }
 
+        startAsyncChapterLoad(ChapterLoadContext(
+            chapter: chapter,
+            chapterIndex: chapterIndex,
+            bookOrigin: bookOrigin,
+            bookName: bookName,
+            configSnapshot: configSnapshot,
+            layoutBounds: layoutBounds,
+            hasRealBounds: hasRealBounds,
+            cacheKey: cacheKey,
+            targetOffset: targetOffset,
+            targetPageIndex: targetPageIndex,
+            persistProgress: persistProgress))
+    }
+
+    private func startAsyncChapterLoad(_ context: ChapterLoadContext) {
+        let engine = textLayoutEngine
         loadChapterTask = Task { [weak self] in
             guard let self else { return }
             do {
                 let content = try await self.getChapterContentUseCase.execute(
-                    chapter: chapter,
-                    origin: bookOrigin)
+                    chapter: context.chapter,
+                    origin: context.bookOrigin)
                 guard !Task.isCancelled else { return }
 
-                if self.handleMissingLocalChapterIfNeeded(chapter: chapter, content: content) {
+                if self.handleMissingLocalChapterIfNeeded(chapter: context.chapter, content: content) {
                     return
                 }
 
                 let input = ChapterPaginationInput(
                     engine: engine,
-                    chapterTitle: chapter.title,
+                    chapterTitle: context.chapter.title,
                     content: content,
-                    chapterIndex: chapterIndex,
-                    bounds: layoutBounds,
-                    config: configSnapshot,
-                    bookName: bookName,
-                    bookOrigin: bookOrigin)
+                    chapterIndex: context.chapterIndex,
+                    bounds: context.layoutBounds,
+                    config: context.configSnapshot,
+                    bookName: context.bookName,
+                    bookOrigin: context.bookOrigin)
                 guard let entry = await Self.computePaginatedEntry(input), !Task.isCancelled else {
                     return
                 }
 
-                self.storeCachedEntry(entry, forKey: cacheKey)
+                self.storeCachedEntry(entry, forKey: context.cacheKey)
                 self.applyLoadedPages(LoadedPagesBatch(
                     pages: entry.pages,
                     fullText: entry.fullText,
-                    chapterIndex: chapterIndex,
-                    targetOffset: targetOffset,
-                    targetPageIndex: targetPageIndex,
-                    hasRealBounds: hasRealBounds,
-                    persistProgress: persistProgress))
-                self.preloadNextChapterIfAvailable(after: chapterIndex, origin: bookOrigin)
-                self.prepaginateAdjacentChapters(around: chapterIndex)
+                    chapterIndex: context.chapterIndex,
+                    targetOffset: context.targetOffset,
+                    targetPageIndex: context.targetPageIndex,
+                    hasRealBounds: context.hasRealBounds,
+                    persistProgress: context.persistProgress))
+                self.preloadNextChapterIfAvailable(after: context.chapterIndex, origin: context.bookOrigin)
+                self.prepaginateAdjacentChapters(around: context.chapterIndex)
             } catch {
                 guard !Task.isCancelled else { return }
                 self.updateState { state in
@@ -363,4 +377,18 @@ extension ReaderViewModel {
             emitEffect(.showToast("已经是第一页了"))
         }
     }
+}
+
+private struct ChapterLoadContext {
+    let chapter: Chapter
+    let chapterIndex: Int
+    let bookOrigin: String
+    let bookName: String
+    let configSnapshot: ReaderConfig
+    let layoutBounds: CGRect
+    let hasRealBounds: Bool
+    let cacheKey: ChapterPaginationCacheKey
+    let targetOffset: Int?
+    let targetPageIndex: Int
+    let persistProgress: Bool
 }
