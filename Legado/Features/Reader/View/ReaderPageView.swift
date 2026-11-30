@@ -3,11 +3,21 @@ import SwiftUI
 import UIKit
 
 /// 单页排版内容呈现视图（支持 6 槽位自定义页眉页脚、正文章节大标题、自定义配色与 CoreText 零冗余绘制）
-public struct ReaderPageView: View {
+public struct ReaderPageView: View, Equatable {
     public enum SpineEdge: Sendable {
         case none
         case trailing // 左页右侧紧邻书脊
         case leading  // 右页左侧紧邻书脊
+    }
+
+    public static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.page == rhs.page
+            && lhs.bookTitle == rhs.bookTitle
+            && lhs.totalPages == rhs.totalPages
+            && lhs.totalChapters == rhs.totalChapters
+            && lhs.maxContentWidth == rhs.maxContentWidth
+            && lhs.spineEdge == rhs.spineEdge
+            && lhs.config.pageVisualKey == rhs.config.pageVisualKey
     }
 
     let page: ReaderPage
@@ -151,12 +161,18 @@ public struct ReaderPageView: View {
             EmptyView()
 
         case .bookTitle:
-            Text(config.chineseConversion.convert(bookTitle))
+            let displayBookTitle = config.chineseConversion == .none
+                ? bookTitle
+                : config.chineseConversion.convert(bookTitle)
+            Text(displayBookTitle)
                 .font(.system(size: fontSize))
                 .foregroundStyle(color)
 
         case .chapterTitle:
-            Text(config.chineseConversion.convert(page.chapterTitle))
+            let displayChapterTitle = config.chineseConversion == .none
+                ? page.chapterTitle
+                : config.chineseConversion.convert(page.chapterTitle)
+            Text(displayChapterTitle)
                 .font(.system(size: fontSize))
                 .foregroundStyle(color)
 
@@ -274,8 +290,8 @@ private struct CoreTextPageCanvas: UIViewRepresentable {
 
     func makeUIView(context _: Context) -> CoreTextDrawView {
         let view = CoreTextDrawView()
-        view.backgroundColor = .clear
-        view.isOpaque = false
+        view.backgroundColor = UIColor(config.effectiveBackgroundColor)
+        view.isOpaque = true
         view.contentMode = .redraw
         return view
     }
@@ -302,6 +318,7 @@ private final class CoreTextDrawView: UIView {
         let letterSpacing: CGFloat
         let isTextJustified: Bool
         let theme: ReaderTheme
+        let customBackgroundHex: String
         let customTextHex: String
         let titleStyle: ChapterTitleStyleConfig
     }
@@ -328,28 +345,28 @@ private final class CoreTextDrawView: UIView {
             letterSpacing: config.letterSpacing,
             isTextJustified: config.isTextJustified,
             theme: config.theme,
+            customBackgroundHex: config.customBackgroundHex,
             customTextHex: config.customTextHex,
             titleStyle: config.titleStyle)
         guard key != lastKey else { return }
         lastKey = key
-        let attributed = TextLayoutEngine.shared.createAttributedString(
+        backgroundColor = UIColor(config.effectiveBackgroundColor)
+        cachedFramesetter = TextLayoutEngine.shared.cachedFramesetter(
             content: content,
-            config: config,
-            titlePrefixLength: titlePrefixLength)
-        cachedFramesetter = attributed.length > 0
-            ? CTFramesetterCreateWithAttributedString(attributed as CFAttributedString)
-            : nil
+            titlePrefixLength: titlePrefixLength,
+            config: config)
         cachedFrame = nil
         cachedFrameSize = .zero
         setNeedsDisplay()
     }
 
     override func draw(_ rect: CGRect) {
-        super.draw(rect)
-        guard let framesetter = cachedFramesetter,
-              let context = UIGraphicsGetCurrentContext() else {
-            return
+        guard let context = UIGraphicsGetCurrentContext() else { return }
+        if let bgColor = backgroundColor {
+            context.setFillColor(bgColor.cgColor)
+            context.fill(rect)
         }
+        guard let framesetter = cachedFramesetter else { return }
 
         if cachedFrame == nil || cachedFrameSize != bounds.size {
             // 底部向下预留 24pt 余量，避免高分屏亚像素舍入导致 CTFrame 吞掉最后一行正文

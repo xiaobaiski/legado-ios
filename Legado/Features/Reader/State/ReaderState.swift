@@ -19,6 +19,12 @@ public struct ReaderState: ViewState, Equatable, Sendable {
     public var toastMessage: String?
     public var bookmarks: [Bookmark]
     public var importedFonts: [ImportedFont]
+    public var chapterFullText: String
+    public var prevChapterTailPage: ReaderPage?
+    public var prevChapterPageCount: Int
+    public var nextChapterHeadPage: ReaderPage?
+    public var nextChapterPageCount: Int
+    public var contentRevision: Int
 
     public init(
         book: Book,
@@ -36,7 +42,13 @@ public struct ReaderState: ViewState, Equatable, Sendable {
         screenBounds: CGRect = .zero,
         toastMessage: String? = nil,
         bookmarks: [Bookmark] = [],
-        importedFonts: [ImportedFont] = []) {
+        importedFonts: [ImportedFont] = [],
+        chapterFullText: String = "",
+        prevChapterTailPage: ReaderPage? = nil,
+        prevChapterPageCount: Int = 0,
+        nextChapterHeadPage: ReaderPage? = nil,
+        nextChapterPageCount: Int = 0,
+        contentRevision: Int = 0) {
         self.book = book
         self.chapters = chapters
         self.currentChapterIndex = currentChapterIndex
@@ -53,6 +65,12 @@ public struct ReaderState: ViewState, Equatable, Sendable {
         self.toastMessage = toastMessage
         self.bookmarks = bookmarks
         self.importedFonts = importedFonts
+        self.chapterFullText = chapterFullText
+        self.prevChapterTailPage = prevChapterTailPage
+        self.prevChapterPageCount = prevChapterPageCount
+        self.nextChapterHeadPage = nextChapterHeadPage
+        self.nextChapterPageCount = nextChapterPageCount
+        self.contentRevision = contentRevision
     }
 
     public var currentChapter: Chapter? {
@@ -66,7 +84,7 @@ public struct ReaderState: ViewState, Equatable, Sendable {
     }
 
     public var currentChapterText: String {
-        pages.map(\.contentText).joined()
+        chapterFullText.isEmpty ? pages.map(\.contentText).joined() : chapterFullText
     }
 
     /// 当前页或双页对开范围内任一页是否已被加为书签

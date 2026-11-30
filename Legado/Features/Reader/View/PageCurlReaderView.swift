@@ -8,6 +8,11 @@ public struct PageCurlReaderView: UIViewControllerRepresentable {
     let currentPageIndex: Int
     let chapterIndex: Int
     let totalChapters: Int
+    let prevChapterTailPage: ReaderPage?
+    let prevChapterPageCount: Int
+    let nextChapterHeadPage: ReaderPage?
+    let nextChapterPageCount: Int
+    let contentRevision: Int
     let config: ReaderConfig
     let isDualPage: Bool
     let maxSingleWidth: CGFloat?
@@ -24,6 +29,11 @@ public struct PageCurlReaderView: UIViewControllerRepresentable {
         currentPageIndex: Int,
         chapterIndex: Int,
         totalChapters: Int,
+        prevChapterTailPage: ReaderPage? = nil,
+        prevChapterPageCount: Int = 0,
+        nextChapterHeadPage: ReaderPage? = nil,
+        nextChapterPageCount: Int = 0,
+        contentRevision: Int = 0,
         config: ReaderConfig,
         isDualPage: Bool,
         maxSingleWidth: CGFloat? = nil,
@@ -38,6 +48,11 @@ public struct PageCurlReaderView: UIViewControllerRepresentable {
         self.currentPageIndex = currentPageIndex
         self.chapterIndex = chapterIndex
         self.totalChapters = totalChapters
+        self.prevChapterTailPage = prevChapterTailPage
+        self.prevChapterPageCount = prevChapterPageCount
+        self.nextChapterHeadPage = nextChapterHeadPage
+        self.nextChapterPageCount = nextChapterPageCount
+        self.contentRevision = contentRevision
         self.config = config
         self.isDualPage = isDualPage
         self.maxSingleWidth = maxSingleWidth
@@ -97,8 +112,9 @@ public struct PageCurlReaderView: UIViewControllerRepresentable {
         }
         context.coordinator.lastRenderedChapter = chapterIndex
         context.coordinator.lastRenderedPageIndex = context.coordinator.alignedIndex(currentPageIndex)
-        context.coordinator.lastConfig = config
+        context.coordinator.lastVisualKey = config.pageVisualKey
         context.coordinator.lastPageCount = pages.count
+        context.coordinator.lastContentRevision = contentRevision
         return controller
     }
 
@@ -108,12 +124,27 @@ public struct PageCurlReaderView: UIViewControllerRepresentable {
         uiViewController.view.backgroundColor = UIColor(config.effectiveBackgroundColor)
 
         let targetAligned = coordinator.alignedIndex(currentPageIndex)
+        let visualKey = config.pageVisualKey
         let chapterChanged = coordinator.lastRenderedChapter != chapterIndex
-        let layoutChanged = coordinator.lastConfig != config
+        let layoutChanged = coordinator.lastVisualKey != visualKey
             || coordinator.lastPageCount != pages.count
+            || coordinator.lastContentRevision != contentRevision
         let pageChanged = coordinator.lastRenderedPageIndex != targetAligned
 
         guard chapterChanged || layoutChanged || pageChanged else { return }
+
+        if coordinator.adoptSentinelIfNeeded(
+            on: uiViewController,
+            chapterIndex: chapterIndex,
+            targetAligned: targetAligned,
+            visualKey: visualKey) {
+            return
+        }
+
+        coordinator.pendingAdoptedSentinel = nil
+        if chapterChanged || layoutChanged {
+            coordinator.controllerCache.removeAll()
+        }
 
         let controllers = coordinator.makeControllersFor(pageIndex: targetAligned)
         guard !controllers.isEmpty else { return }
@@ -124,8 +155,9 @@ public struct PageCurlReaderView: UIViewControllerRepresentable {
 
         coordinator.lastRenderedChapter = chapterIndex
         coordinator.lastRenderedPageIndex = targetAligned
-        coordinator.lastConfig = config
+        coordinator.lastVisualKey = visualKey
         coordinator.lastPageCount = pages.count
+        coordinator.lastContentRevision = contentRevision
 
         if shouldAnimate {
             coordinator.isTransitioning = true
@@ -136,7 +168,9 @@ public struct PageCurlReaderView: UIViewControllerRepresentable {
             }
         }
     }
+}
 
+extension PageCurlReaderView {
     @MainActor
     public final class Coordinator: NSObject,
         UIPageViewControllerDataSource,
@@ -146,12 +180,41 @@ public struct PageCurlReaderView: UIViewControllerRepresentable {
         var lastRenderedChapter = -1
         var lastRenderedPageIndex = -1
         var lastPageCount = -1
-        var lastConfig: ReaderConfig?
+        var lastContentRevision = -1
+        var lastVisualKey: ReaderPageVisualKey?
+        var controllerCache: [Int: IndexedPageHostingController] = [:]
+        var pendingAdoptedSentinel: AdoptedSentinelTarget?
         var isTransitioning = false
         private var lastChapterRequestAt: Date = .distantPast
 
         init(parent: PageCurlReaderView) {
             self.parent = parent
+        }
+
+        func adoptSentinelIfNeeded(
+            on controller: UIPageViewController,
+            chapterIndex: Int,
+            targetAligned: Int,
+            visualKey: ReaderPageVisualKey) -> Bool {
+            guard lastRenderedChapter != chapterIndex,
+                  let adopted = pendingAdoptedSentinel,
+                  adopted.chapter == chapterIndex,
+                  adopted.pageIndex == targetAligned,
+                  let activeVC = controller.viewControllers?.first as? IndexedPageHostingController,
+                  activeVC.chapterSentinel != .none else {
+                return false
+            }
+            pendingAdoptedSentinel = nil
+            activeVC.chapterSentinel = .none
+            activeVC.pageIndex = targetAligned
+            controllerCache = [targetAligned: activeVC]
+            lastRenderedChapter = chapterIndex
+            lastRenderedPageIndex = targetAligned
+            lastVisualKey = visualKey
+            lastPageCount = parent.pages.count
+            lastContentRevision = parent.contentRevision
+            controller.setViewControllers([activeVC], direction: .forward, animated: false)
+            return true
         }
 
         private func requestChapterTurnIfAllowed(_ action: @escaping @MainActor () -> Void) {
@@ -181,17 +244,19 @@ public struct PageCurlReaderView: UIViewControllerRepresentable {
 
         @objc func handleBoundaryPan(_ recognizer: UIPanGestureRecognizer) {
             guard recognizer.state == .ended, !parent.pages.isEmpty else { return }
-            let dx = recognizer.translation(in: recognizer.view).x
-            let dy = recognizer.translation(in: recognizer.view).y
-            guard abs(dx) > abs(dy), abs(dx) > 52 else { return }
+            let deltaX = recognizer.translation(in: recognizer.view).x
+            let deltaY = recognizer.translation(in: recognizer.view).y
+            guard abs(deltaX) > abs(deltaY), abs(deltaX) > 52 else { return }
 
             let aligned = alignedIndex(parent.currentPageIndex)
             let step = effectivePageStep
-            if dx > 52, aligned <= 0, parent.chapterIndex > 0 {
+            if deltaX > 52, aligned <= 0, parent.chapterIndex > 0 {
                 requestChapterTurnIfAllowed { [weak self] in
                     self?.parent.onRequestPrevChapter()
                 }
-            } else if dx < -52, aligned + step >= parent.pages.count, parent.chapterIndex + 1 < parent.totalChapters {
+            } else if deltaX < -52,
+                      aligned + step >= parent.pages.count,
+                      parent.chapterIndex + 1 < parent.totalChapters {
                 requestChapterTurnIfAllowed { [weak self] in
                     self?.parent.onRequestNextChapter()
                 }
@@ -228,6 +293,9 @@ public struct PageCurlReaderView: UIViewControllerRepresentable {
         }
 
         private func makePageController(for index: Int) -> IndexedPageHostingController {
+            if let cached = controllerCache[index] {
+                return cached
+            }
             let page = parent.pages[index]
             let spineEdge: ReaderPageView.SpineEdge = effectivePageStep == 2
                 ? (index % 2 == 0 ? .trailing : .leading)
@@ -240,9 +308,39 @@ public struct PageCurlReaderView: UIViewControllerRepresentable {
                 config: parent.config,
                 maxContentWidth: effectivePageStep == 2 ? nil : parent.maxSingleWidth,
                 spineEdge: spineEdge)
-            let controller = IndexedPageHostingController(pageIndex: index, rootView: view)
+            let controller = IndexedPageHostingController(pageIndex: index, sentinel: .none, rootView: view)
+            controller.view.backgroundColor = UIColor(parent.config.effectiveBackgroundColor)
+            cacheController(controller, for: index)
+            return controller
+        }
+
+        private func makeSentinelController(
+            page: ReaderPage,
+            totalPages: Int,
+            sentinel: ChapterSentinel) -> IndexedPageHostingController {
+            let view = ReaderPageView(
+                page: page,
+                bookTitle: parent.bookTitle,
+                totalPages: totalPages,
+                totalChapters: parent.totalChapters,
+                config: parent.config,
+                maxContentWidth: parent.maxSingleWidth,
+                spineEdge: .none)
+            let controller = IndexedPageHostingController(pageIndex: page.pageIndex, sentinel: sentinel, rootView: view)
             controller.view.backgroundColor = UIColor(parent.config.effectiveBackgroundColor)
             return controller
+        }
+
+        private func cacheController(_ controller: IndexedPageHostingController, for index: Int) {
+            controllerCache[index] = controller
+            while controllerCache.count > 7 {
+                let anchor = parent.currentPageIndex
+                if let farthest = controllerCache.keys.max(by: { abs($0 - anchor) < abs($1 - anchor) }) {
+                    controllerCache.removeValue(forKey: farthest)
+                } else {
+                    break
+                }
+            }
         }
 
         private func makeBlankPageController(pageIndex: Int) -> IndexedPageHostingController {
@@ -262,7 +360,7 @@ public struct PageCurlReaderView: UIViewControllerRepresentable {
                 totalChapters: parent.totalChapters,
                 config: blankConfig,
                 spineEdge: .leading)
-            let controller = IndexedPageHostingController(pageIndex: pageIndex, rootView: view)
+            let controller = IndexedPageHostingController(pageIndex: pageIndex, sentinel: .none, rootView: view)
             controller.view.backgroundColor = UIColor(parent.config.effectiveBackgroundColor)
             return controller
         }
@@ -272,10 +370,20 @@ public struct PageCurlReaderView: UIViewControllerRepresentable {
         public func pageViewController(
             _: UIPageViewController,
             viewControllerBefore viewController: UIViewController) -> UIViewController? {
-            guard let current = viewController as? IndexedPageHostingController else { return nil }
+            guard let current = viewController as? IndexedPageHostingController,
+                  current.chapterSentinel == .none else { return nil }
             let prevIndex = current.pageIndex - 1
             if prevIndex >= 0 && prevIndex < parent.pages.count {
                 return makePageController(for: prevIndex)
+            }
+            if effectivePageStep == 1,
+               current.pageIndex == 0,
+               parent.chapterIndex > 0,
+               let prevTail = parent.prevChapterTailPage {
+                return makeSentinelController(
+                    page: prevTail,
+                    totalPages: max(parent.prevChapterPageCount, 1),
+                    sentinel: .prevChapter)
             }
             return nil
         }
@@ -283,13 +391,23 @@ public struct PageCurlReaderView: UIViewControllerRepresentable {
         public func pageViewController(
             _: UIPageViewController,
             viewControllerAfter viewController: UIViewController) -> UIViewController? {
-            guard let current = viewController as? IndexedPageHostingController else { return nil }
+            guard let current = viewController as? IndexedPageHostingController,
+                  current.chapterSentinel == .none else { return nil }
             let nextIndex = current.pageIndex + 1
             if nextIndex >= 0 && nextIndex < parent.pages.count {
                 return makePageController(for: nextIndex)
             }
             if effectivePageStep == 2 && nextIndex == parent.pages.count && nextIndex % 2 == 1 {
                 return makeBlankPageController(pageIndex: nextIndex)
+            }
+            if effectivePageStep == 1,
+               current.pageIndex == parent.pages.count - 1,
+               parent.chapterIndex + 1 < parent.totalChapters,
+               let nextHead = parent.nextChapterHeadPage {
+                return makeSentinelController(
+                    page: nextHead,
+                    totalPages: max(parent.nextChapterPageCount, 1),
+                    sentinel: .nextChapter)
             }
             return nil
         }
@@ -306,18 +424,49 @@ public struct PageCurlReaderView: UIViewControllerRepresentable {
                   let first = pageViewController.viewControllers?.first as? IndexedPageHostingController else {
                 return
             }
-            let newIndex = alignedIndex(first.pageIndex)
-            lastRenderedPageIndex = newIndex
-            parent.onPageChanged(newIndex)
+            switch first.chapterSentinel {
+            case .nextChapter:
+                pendingAdoptedSentinel = AdoptedSentinelTarget(
+                    chapter: parent.chapterIndex + 1,
+                    pageIndex: 0)
+                controllerCache.removeAll()
+                parent.onRequestNextChapter()
+
+            case .prevChapter:
+                let prevLastPage = max(parent.prevChapterPageCount - 1, 0)
+                pendingAdoptedSentinel = AdoptedSentinelTarget(
+                    chapter: parent.chapterIndex - 1,
+                    pageIndex: prevLastPage)
+                controllerCache.removeAll()
+                parent.onRequestPrevChapter()
+
+            case .none:
+                let newIndex = alignedIndex(first.pageIndex)
+                lastRenderedPageIndex = newIndex
+                parent.onPageChanged(newIndex)
+            }
         }
     }
 }
 
-private final class IndexedPageHostingController: UIHostingController<ReaderPageView> {
-    let pageIndex: Int
+enum ChapterSentinel {
+    case none
+    case prevChapter
+    case nextChapter
+}
 
-    init(pageIndex: Int, rootView: ReaderPageView) {
+struct AdoptedSentinelTarget {
+    let chapter: Int
+    let pageIndex: Int
+}
+
+private final class IndexedPageHostingController: UIHostingController<ReaderPageView> {
+    var pageIndex: Int
+    var chapterSentinel: ChapterSentinel
+
+    init(pageIndex: Int, sentinel: ChapterSentinel = .none, rootView: ReaderPageView) {
         self.pageIndex = pageIndex
+        self.chapterSentinel = sentinel
         super.init(rootView: rootView)
     }
 

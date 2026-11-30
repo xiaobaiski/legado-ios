@@ -15,13 +15,47 @@ public struct PaginatedFullText: Sendable {
     }
 }
 
-/// 基于 CoreText 的高性能非阻塞分页排版引擎（支持正文章节大标题排版、精确定位与 pixel-perfect 绘制）
+/// 基于 CoreText 的高性能非阻塞分页排版引擎（支持正文章节大标题排版、CTFramesetter 预热缓存与协作式取消）
 public final class TextLayoutEngine: Sendable {
     public static let shared = TextLayoutEngine()
     public static let verticalCanvasPadding: CGFloat = 6
     private static let paragraphTrimChars = CharacterSet(charactersIn: " \t\u{3000}\u{00A0}\r")
+    private let framesetterCache = FramesetterCache()
 
     public init() {}
+
+    /// 清空 CTFramesetter 渲染缓存（如规则修改或内存告警时调用）
+    public func clearRenderCache() {
+        framesetterCache.clear()
+    }
+
+    /// 预热指定单页的 CoreText 排版框架，让后续翻页实现零卡顿直出
+    public func warmFramesetter(for page: ReaderPage, config: ReaderConfig) {
+        _ = cachedFramesetter(
+            content: page.contentText,
+            titlePrefixLength: page.titlePrefixLength,
+            config: config)
+    }
+
+    /// 读取或构建并缓存单页 CTFramesetter（线程安全，供预热与主线程绘制共享）
+    public func cachedFramesetter(
+        content: String,
+        titlePrefixLength: Int,
+        config: ReaderConfig) -> CTFramesetter? {
+        guard !content.isEmpty else { return nil }
+        let cacheKey = Self.framesetterKey(content: content, titlePrefixLength: titlePrefixLength, config: config)
+        if let hit = framesetterCache.object(forKey: cacheKey) {
+            return hit
+        }
+        let attributed = createAttributedString(
+            content: content,
+            config: config,
+            titlePrefixLength: titlePrefixLength)
+        guard attributed.length > 0 else { return nil }
+        let framesetter = CTFramesetterCreateWithAttributedString(attributed as CFAttributedString)
+        framesetterCache.setObject(framesetter, forKey: cacheKey)
+        return framesetter
+    }
 
     /// 计算与 ReaderPageView 严格像素对齐的有效页眉高度
     public static func effectiveTopMargin(for config: ReaderConfig) -> CGFloat {
@@ -102,13 +136,16 @@ public final class TextLayoutEngine: Sendable {
         bounds: CGRect,
         config: ReaderConfig,
         bookName: String? = nil,
-        bookOrigin: String? = nil) -> [ReaderPage] {
+        bookOrigin: String? = nil,
+        shouldCancel: (@Sendable () -> Bool)? = nil) -> [ReaderPage] {
+        if shouldCancel?() == true { return [] }
         let built = buildPaginatedFullText(
             chapterTitle: chapterTitle,
             content: content,
             config: config,
             bookName: bookName,
             bookOrigin: bookOrigin)
+        if shouldCancel?() == true { return [] }
         let displayTitle = built.displayTitle
 
         guard !content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
@@ -131,13 +168,15 @@ public final class TextLayoutEngine: Sendable {
             ? config.titleStyle.topSpacing
             : 0
 
-        let pages = slicePages(
+        let request = PageSliceRequest(
             attrString: attrString,
             chapterTitle: displayTitle,
             chapterIndex: chapterIndex,
             renderRect: renderRect,
             chapterTitlePrefixLength: built.titlePrefixLength,
             firstPageTopOffset: topOffset)
+        let pages = slicePages(request: request, shouldCancel: shouldCancel)
+        if shouldCancel?() == true { return [] }
 
         if pages.isEmpty {
             return [
@@ -153,26 +192,25 @@ public final class TextLayoutEngine: Sendable {
     }
 
     private func slicePages(
-        attrString: NSAttributedString,
-        chapterTitle: String,
-        chapterIndex: Int,
-        renderRect: CGRect,
-        chapterTitlePrefixLength: Int,
-        firstPageTopOffset: CGFloat) -> [ReaderPage] {
-        let framesetter = CTFramesetterCreateWithAttributedString(attrString as CFAttributedString)
-        let path = CGPath(rect: renderRect, transform: nil)
-        let firstHeight = max(renderRect.height - max(firstPageTopOffset, 0), 80)
-        let firstPath = firstPageTopOffset > 0
-            ? CGPath(rect: CGRect(x: 0, y: 0, width: renderRect.width, height: firstHeight), transform: nil)
+        request: PageSliceRequest,
+        shouldCancel: (@Sendable () -> Bool)?) -> [ReaderPage] {
+        let framesetter = CTFramesetterCreateWithAttributedString(request.attrString as CFAttributedString)
+        let path = CGPath(rect: request.renderRect, transform: nil)
+        let firstHeight = max(request.renderRect.height - max(request.firstPageTopOffset, 0), 80)
+        let firstPath = request.firstPageTopOffset > 0
+            ? CGPath(rect: CGRect(x: 0, y: 0, width: request.renderRect.width, height: firstHeight), transform: nil)
             : path
-        let nsText = attrString.string as NSString
-        let totalLength = attrString.length
+        let nsText = request.attrString.string as NSString
+        let totalLength = request.attrString.length
 
         var pages: [ReaderPage] = []
         var textPos = 0
         var pageIndex = 0
 
         while textPos < totalLength {
+            if shouldCancel?() == true {
+                return []
+            }
             let activePath = (textPos == 0) ? firstPath : path
             let frame = CTFramesetterCreateFrame(framesetter, CFRange(location: textPos, length: 0), activePath, nil)
             let visibleRange = CTFrameGetVisibleStringRange(frame)
@@ -181,11 +219,11 @@ public final class TextLayoutEngine: Sendable {
             }
 
             let nsRange = NSRange(location: visibleRange.location, length: visibleRange.length)
-            let pageTitlePrefix = max(0, min(chapterTitlePrefixLength - nsRange.location, nsRange.length))
+            let pageTitlePrefix = max(0, min(request.chapterTitlePrefixLength - nsRange.location, nsRange.length))
             pages.append(ReaderPage(
                 pageIndex: pageIndex,
-                chapterIndex: chapterIndex,
-                chapterTitle: chapterTitle,
+                chapterIndex: request.chapterIndex,
+                chapterTitle: request.chapterTitle,
                 textRange: nsRange,
                 contentText: nsText.substring(with: nsRange),
                 titlePrefixLength: pageTitlePrefix))
@@ -253,5 +291,68 @@ public final class TextLayoutEngine: Sendable {
             ], range: NSRange(location: 0, length: clampedTitleLen))
         }
         return mutable
+    }
+
+    private static func framesetterKey(
+        content: String,
+        titlePrefixLength: Int,
+        config: ReaderConfig) -> String {
+        let style = config.titleStyle
+        return [
+            config.fontFamily.rawValue,
+            config.customFontName ?? "",
+            "\(config.fontSize)",
+            config.fontWeight.rawValue,
+            config.isBoldFont ? "1" : "0",
+            "\(config.lineSpacing)",
+            "\(config.paragraphSpacing)",
+            "\(config.letterSpacing)",
+            config.isTextJustified ? "1" : "0",
+            config.theme.rawValue,
+            config.customTextHex,
+            style.alignment.rawValue,
+            "\(style.sizeDelta)",
+            "\(style.topSpacing)",
+            "\(style.bottomSpacing)",
+            "\(titlePrefixLength)",
+            content,
+        ].joined(separator: "|")
+    }
+}
+
+private struct PageSliceRequest {
+    let attrString: NSAttributedString
+    let chapterTitle: String
+    let chapterIndex: Int
+    let renderRect: CGRect
+    let chapterTitlePrefixLength: Int
+    let firstPageTopOffset: CGFloat
+}
+
+private final class FramesetterBox: NSObject {
+    let value: CTFramesetter
+
+    init(_ value: CTFramesetter) {
+        self.value = value
+    }
+}
+
+private final class FramesetterCache: @unchecked Sendable {
+    private let cache: NSCache<NSString, FramesetterBox> = {
+        let storage = NSCache<NSString, FramesetterBox>()
+        storage.countLimit = 48
+        return storage
+    }()
+
+    func object(forKey key: String) -> CTFramesetter? {
+        cache.object(forKey: key as NSString)?.value
+    }
+
+    func setObject(_ value: CTFramesetter, forKey key: String) {
+        cache.setObject(FramesetterBox(value), forKey: key as NSString)
+    }
+
+    func clear() {
+        cache.removeAllObjects()
     }
 }

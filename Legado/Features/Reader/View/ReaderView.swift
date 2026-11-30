@@ -89,7 +89,7 @@ public struct ReaderView: View {
                 viewModel.reloadExternalReaderConfig()
             }
             .onChange(of: viewModel.state.currentPageIndex) { _, _ in
-                scheduleScreenKeepOnTimer()
+                scheduleScreenKeepOnTimer(onlyWhenCountingDown: true)
             }
             .onChange(of: viewModel.state.config.followSystemBrightness) { _, _ in
                 applySystemDisplaySettings()
@@ -127,9 +127,10 @@ public struct ReaderView: View {
                     viewModel.send(.refreshImportedFonts)
                     isFontChooserPresented = true
                 }
-            }) {
+            },
+            content: {
                 moreSettingsSheetView
-        }
+            })
         .sheet(isPresented: $isFontChooserPresented) {
             fontChooserSheetView
                 .onAppear {

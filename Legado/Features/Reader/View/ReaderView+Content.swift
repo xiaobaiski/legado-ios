@@ -5,7 +5,7 @@ import SwiftUI
 extension ReaderView {
     @ViewBuilder
     func contentLayer(width: CGFloat, safeArea: EdgeInsets = EdgeInsets()) -> some View {
-        if viewModel.state.isLoading {
+        if viewModel.state.isLoading && viewModel.state.pages.isEmpty {
             ProgressView("正在排版正文...")
                 .tint(viewModel.state.config.effectiveTextColor)
         } else if viewModel.state.pages.isEmpty {
@@ -25,14 +25,17 @@ extension ReaderView {
             case .curl:
                 pagerContent(width: width, transitionStyle: .pageCurl)
 
-            case .cover, .none:
-                pagedContent(width: width, animated: viewModel.state.config.pageTurnMode == .cover)
+            case .cover:
+                coverContent
 
             case .slide:
                 pagerContent(width: width, transitionStyle: .scroll)
 
             case .scroll:
                 smoothScrollContent(autoScroll: viewModel.state.isAutoPaging, safeArea: safeArea)
+
+            case .none:
+                instantPagedContent(width: width)
             }
         }
     }
@@ -50,6 +53,7 @@ extension ReaderView {
                 chapterTitle: chapterTitle,
                 contentText: viewModel.state.currentChapterText,
                 titlePrefixLength: viewModel.state.pages.first?.titlePrefixLength ?? 0,
+                contentRevision: viewModel.state.contentRevision,
                 initialOffset: viewModel.currentScrollTargetOffset,
                 safeAreaTop: safeArea.top,
                 safeAreaBottom: safeArea.bottom,
@@ -83,19 +87,58 @@ extension ReaderView {
         }
     }
 
+    var coverContent: some View {
+        let state = viewModel.state
+        let isDual = state.config.isDualPageActive(for: state.screenBounds)
+        return CoverPageReaderView(
+            bookTitle: state.book.name,
+            pages: state.pages,
+            currentPageIndex: state.currentPageIndex,
+            chapterIndex: state.currentChapterIndex,
+            totalChapters: state.chapters.count,
+            prevChapterTailPage: state.prevChapterTailPage,
+            prevChapterPageCount: state.prevChapterPageCount,
+            nextChapterHeadPage: state.nextChapterHeadPage,
+            nextChapterPageCount: state.nextChapterPageCount,
+            config: state.config,
+            isDualPage: isDual,
+            isHUDVisible: state.isHUDVisible,
+            onNextPage: { viewModel.send(.nextPage) },
+            onPrevPage: { viewModel.send(.prevPage) },
+            onTapLocation: { xRatio, yRatio in
+                handleTapAt(xRatio: xRatio, yRatio: yRatio)
+            },
+            onLongPress: {
+                if !viewModel.state.isHUDVisible {
+                    isTextActionPresented = true
+                }
+            },
+            onDismissHUD: { viewModel.send(.hideHUD) },
+            onBoundaryReached: { isEnd in
+                toastMessage = isEnd ? "已经是最后一页了" : "已经是第一页了"
+            })
+            .ignoresSafeArea()
+    }
+
     func pagerContent(
         width _: CGFloat,
         transitionStyle: UIPageViewController.TransitionStyle) -> some View {
-        let config = viewModel.state.config
-        let isDual = config.isDualPageActive(for: viewModel.state.screenBounds)
+        let state = viewModel.state
+        let config = state.config
+        let isDual = config.isDualPageActive(for: state.screenBounds)
         let styleKey = transitionStyle == .pageCurl ? "curl" : "slide"
 
         return PageCurlReaderView(
-            bookTitle: viewModel.state.book.name,
-            pages: viewModel.state.pages,
-            currentPageIndex: viewModel.state.currentPageIndex,
-            chapterIndex: viewModel.state.currentChapterIndex,
-            totalChapters: viewModel.state.chapters.count,
+            bookTitle: state.book.name,
+            pages: state.pages,
+            currentPageIndex: state.currentPageIndex,
+            chapterIndex: state.currentChapterIndex,
+            totalChapters: state.chapters.count,
+            prevChapterTailPage: state.prevChapterTailPage,
+            prevChapterPageCount: state.prevChapterPageCount,
+            nextChapterHeadPage: state.nextChapterHeadPage,
+            nextChapterPageCount: state.nextChapterPageCount,
+            contentRevision: state.contentRevision,
             config: config,
             isDualPage: isDual,
             maxSingleWidth: nil,
@@ -104,14 +147,10 @@ extension ReaderView {
                 viewModel.send(.jumpToPage(newIndex))
             },
             onRequestNextChapter: {
-                navigateAdjacentChapter(delta: 1)
+                viewModel.send(.nextPage)
             },
             onRequestPrevChapter: {
-                if viewModel.state.currentChapterIndex > 0 {
-                    viewModel.send(.loadChapter(viewModel.state.currentChapterIndex - 1))
-                } else {
-                    toastMessage = "已经是第一章了"
-                }
+                viewModel.send(.prevPage)
             },
             onTapLocation: { xRatio, yRatio in
                 handleTapAt(xRatio: xRatio, yRatio: yRatio)
@@ -125,7 +164,7 @@ extension ReaderView {
             .ignoresSafeArea()
     }
 
-    func pagedContent(width: CGFloat, animated: Bool) -> some View {
+    func instantPagedContent(width: CGFloat) -> some View {
         let isDual = viewModel.state.config.isDualPageActive(for: viewModel.state.screenBounds)
         let alignedLeftIndex = isDual
             ? (viewModel.state.currentPageIndex - viewModel.state.currentPageIndex % 2)
@@ -144,8 +183,6 @@ extension ReaderView {
                     totalPages: viewModel.state.pages.count,
                     totalChapters: viewModel.state.chapters.count,
                     config: viewModel.state.config)
-                    .id("dual_\(leftPage.chapterIndex)_\(leftPage.pageIndex)")
-                    .transition(animated ? .opacity : .identity)
             } else if let page = viewModel.state.currentPage {
                 ReaderPageView(
                     page: page,
@@ -154,12 +191,10 @@ extension ReaderView {
                     totalChapters: viewModel.state.chapters.count,
                     config: viewModel.state.config,
                     maxContentWidth: nil)
-                    .id("\(page.chapterIndex)_\(page.pageIndex)")
-                    .transition(animated ? .opacity : .identity)
+                    .equatable()
             }
             tapGestureOverlay(width: width)
         }
-        .animation(animated ? .easeOut(duration: 0.16) : nil, value: viewModel.state.currentPageIndex)
         .gesture(
             DragGesture(minimumDistance: 24)
                 .onEnded { value in

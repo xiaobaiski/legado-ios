@@ -152,16 +152,23 @@ extension ReaderView {
         }
     }
 
-    func scheduleScreenKeepOnTimer() {
+    func scheduleScreenKeepOnTimer(onlyWhenCountingDown: Bool = false) {
+        let duration = viewModel.state.config.keepScreenOnDuration
+        if onlyWhenCountingDown, duration == .system || duration == .always {
+            return
+        }
         screenKeepOnTask?.cancel()
         screenKeepOnTask = nil
-        let duration = viewModel.state.config.keepScreenOnDuration
         switch duration {
         case .system:
-            UIApplication.shared.isIdleTimerDisabled = false
+            if UIApplication.shared.isIdleTimerDisabled {
+                UIApplication.shared.isIdleTimerDisabled = false
+            }
 
         case .always:
-            UIApplication.shared.isIdleTimerDisabled = true
+            if !UIApplication.shared.isIdleTimerDisabled {
+                UIApplication.shared.isIdleTimerDisabled = true
+            }
 
         case .minutes5, .minutes10, .minutes30:
             UIApplication.shared.isIdleTimerDisabled = true

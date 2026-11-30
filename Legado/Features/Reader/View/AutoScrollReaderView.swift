@@ -7,6 +7,7 @@ public struct AutoScrollReaderView: UIViewRepresentable {
     let chapterTitle: String
     let contentText: String
     let titlePrefixLength: Int
+    var contentRevision: Int = 0
     let initialOffset: Int
     let safeAreaTop: CGFloat
     let safeAreaBottom: CGFloat
@@ -107,9 +108,9 @@ public struct AutoScrollReaderView: UIViewRepresentable {
         func applyContentIfNeeded(to textView: UITextView, resetOffset: Bool) {
             let renderKey = ScrollRenderKey(
                 chapterIndex: parent.chapterIndex,
+                contentRevision: parent.contentRevision,
                 titlePrefixLength: parent.titlePrefixLength,
-                contentText: parent.contentText,
-                config: parent.config)
+                visualKey: parent.config.pageVisualKey)
             let topInset = max(parent.config.topMargin, parent.safeAreaTop + 8)
             let bottomInset = max(parent.config.bottomMargin, parent.safeAreaBottom + 16) + 56
             textView.textContainerInset = UIEdgeInsets(
@@ -138,25 +139,25 @@ public struct AutoScrollReaderView: UIViewRepresentable {
         }
 
         private func scrollTextView(_ textView: UITextView, toCharacterOffset offset: Int) {
-            let targetY: CGFloat
-            let totalLen = textView.attributedText.length
-            let clamped = min(max(offset, 0), max(totalLen - 1, 0))
-            if clamped > 0, totalLen > 0 {
-                textView.layoutManager.ensureLayout(for: textView.textContainer)
-                let glyphIndex = textView.layoutManager.glyphIndexForCharacter(at: clamped)
-                let rect = textView.layoutManager.boundingRect(
-                    forGlyphRange: NSRange(location: glyphIndex, length: 1),
-                    in: textView.textContainer)
-                let maxY = max(textView.contentSize.height - textView.bounds.height, 0)
-                targetY = min(max(rect.minY, 0), maxY)
-            } else {
-                targetY = 0
-            }
-
             DispatchQueue.main.async { [weak self, weak textView] in
                 guard let textView else { return }
-                let maxY = max(textView.contentSize.height - textView.bounds.height, 0)
-                textView.setContentOffset(CGPoint(x: 0, y: min(targetY, maxY)), animated: false)
+                textView.layoutIfNeeded()
+                let totalLen = textView.attributedText.length
+                let clamped = min(max(offset, 0), max(totalLen - 1, 0))
+                let targetY: CGFloat
+                if clamped > 0, totalLen > 0 {
+                    textView.layoutManager.ensureLayout(
+                        forCharacterRange: NSRange(location: 0, length: min(clamped + 1, totalLen)))
+                    let glyphIndex = textView.layoutManager.glyphIndexForCharacter(at: clamped)
+                    let rect = textView.layoutManager.boundingRect(
+                        forGlyphRange: NSRange(location: glyphIndex, length: 1),
+                        in: textView.textContainer)
+                    let maxY = max(textView.contentSize.height - textView.bounds.height, 0)
+                    targetY = min(max(rect.minY, 0), maxY)
+                } else {
+                    targetY = 0
+                }
+                textView.setContentOffset(CGPoint(x: 0, y: targetY), animated: false)
                 self?.lastAppliedExternalOffset = offset
             }
         }
@@ -185,14 +186,11 @@ public struct AutoScrollReaderView: UIViewRepresentable {
 
         // MARK: - UIScrollViewDelegate
 
-        public func scrollViewDidEndDragging(_ scrollView: UIScrollView, willDecelerate decelerate: Bool) {
+        public func scrollViewDidEndDragging(_ scrollView: UIScrollView, willDecelerate _: Bool) {
             guard let textView = scrollView as? UITextView else { return }
             emitCurrentOffset(from: textView)
             if !parent.isAutoScrolling {
                 checkPullChapterEdge(scrollView)
-            }
-            if !decelerate {
-                emitCurrentOffset(from: textView)
             }
         }
 
@@ -230,6 +228,7 @@ public struct AutoScrollReaderView: UIViewRepresentable {
             lastOffsetSyncAt = 0
             let proxy = WeakDisplayLinkProxy(target: self)
             let link = CADisplayLink(target: proxy, selector: #selector(WeakDisplayLinkProxy.handleTick(_:)))
+            link.preferredFrameRateRange = CAFrameRateRange(minimum: 60, maximum: 120, preferred: 120)
             link.add(to: .main, forMode: .common)
             displayLink = link
         }
@@ -305,7 +304,7 @@ private final class WeakDisplayLinkProxy: NSObject, @unchecked Sendable {
 
 private struct ScrollRenderKey: Equatable {
     let chapterIndex: Int
+    let contentRevision: Int
     let titlePrefixLength: Int
-    let contentText: String
-    let config: ReaderConfig
+    let visualKey: ReaderPageVisualKey
 }

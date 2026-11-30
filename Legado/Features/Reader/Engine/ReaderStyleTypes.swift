@@ -14,7 +14,7 @@ public enum ChapterTitleAlignment: String, CaseIterable, Identifiable, Codable, 
 }
 
 /// 正文章节大标题排版配置（对标 Legado `TipConfigDialog` 标题样式设置）
-public struct ChapterTitleStyleConfig: Equatable, Codable, Sendable {
+public struct ChapterTitleStyleConfig: Equatable, Hashable, Codable, Sendable {
     public var alignment: ChapterTitleAlignment
     public var sizeDelta: CGFloat
     public var topSpacing: CGFloat
@@ -53,7 +53,7 @@ public enum ReadTipItem: String, CaseIterable, Identifiable, Codable, Sendable {
 }
 
 /// 页眉 / 页脚 6 槽位自定义信息栏配置（对标 Legado `ReadTipConfig`）
-public struct HeaderFooterTipConfig: Equatable, Codable, Sendable {
+public struct HeaderFooterTipConfig: Equatable, Hashable, Codable, Sendable {
     public var headerLeft: ReadTipItem
     public var headerCenter: ReadTipItem
     public var headerRight: ReadTipItem

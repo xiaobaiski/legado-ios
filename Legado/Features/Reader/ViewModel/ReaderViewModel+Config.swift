@@ -68,8 +68,7 @@ extension ReaderViewModel {
             handleDeleteImportedFont(font)
 
         case .refreshImportedFonts:
-            let fonts = LocalFontManager.shared.listImportedFonts()
-            updateState { $0.importedFonts = fonts }
+            refreshImportedFontsAsync()
 
         case .repaginate:
             repaginateCurrentChapter()
@@ -203,6 +202,9 @@ extension ReaderViewModel {
     }
 
     func notifyRulesChanged() {
+        rulesVersion += 1
+        paginatedChapterCache.removeAll()
+        textLayoutEngine.clearRenderCache()
         realtimeSyncService?.noteLocalRulesModified()
         realtimeSyncService?.scheduleRulesPush()
         repaginateCurrentChapter()
@@ -210,10 +212,14 @@ extension ReaderViewModel {
 
     func reloadExternalReaderConfig() {
         let latest = ReaderConfigStore.load()
-        if latest != state.config {
-            updateState { $0.config = latest }
+        let old = state.config
+        guard latest != old else { return }
+        let needsRepagination = latest.requiresRepagination(comparedTo: old)
+        updateState { $0.config = latest }
+        if needsRepagination {
+            paginatedChapterCache.removeAll()
+            repaginateCurrentChapter()
         }
-        repaginateCurrentChapter()
     }
 }
 

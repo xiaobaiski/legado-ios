@@ -1,5 +1,27 @@
 # Changelog
 
+## [1.4.2] - 2026-11-30
+
+### 优化
+- **零闪屏加载与邻章预分页缓存**：
+  - `ReaderViewModel` 新增窗口化邻章预分页缓存（最多保留前后共 5 章）与协作式取消机制，`loadChapterContent` 命中缓存时同步原子切换页面，切换章节时保留当前内容直至新章就绪，彻底消除“正在排版正文”闪烁；
+  - `TextLayoutEngine` 新增线程安全 `CTFramesetter` 缓存并支持前后相邻页与邻章边界页的 `.utility` 级后台预热；
+  - 启动阅读器零磁盘 I/O 读取已缓存的本地字体列表，并在后台线程按需完成磁盘字体目录扫描，降低首帧阻塞。
+- **120Hz 全模式流畅翻页升级**：
+  - 默认「覆盖」模式全面升级为原生跟手平滑覆盖翻页视图（`CoverPageReaderView`），支持实时跟手平移、页边动态投影、单指轻点平滑滑出动画及跨章无缝覆盖过渡，同时在边界提供弹性阻尼反馈；
+  - 「仿真 / 滑动」模式（`PageCurlReaderView`）复用最多 7 个 `UIHostingController` 并引入邻章哨兵页无缝翻章，消除 `updateUIViewController` 高频冗余重置；
+  - 「无动画」模式保持单页画布原位复用与零动画瞬间切换；「连续滚动」模式启用 `CAFrameRateRange` 60–120Hz ProMotion 高刷并优化按字符区间局部 `NSLayoutManager` 布局与冷启动定位。
+- **滑块调节与落盘性能收敛**：
+  - 拆分 `ReaderPageVisualKey` 与 `ReaderPaginationKey`，调节屏幕亮度、护眼暖光、自动滚动速度与实体键偏好不再触发全量视图重绘与正文重排；
+  - 排版滑块连续拖动采用 45ms 重排防抖与 250ms 配置落盘防抖，普通翻页采用 350ms 合并写入数据库，退出或切后台时同步冲洗。
+
+### 修复
+- 修复开启「覆盖 / 仿真 / 滑动」等翻页模式时向上翻回上一章总是落到第 1 页而非末页的体验割裂问题；
+- 修复部分单页字体/样式变动下 `CoreTextDrawView` 与 `ScrollRenderKey` 缓存未失效或亮度频繁重置 `isIdleTimerDisabled` 的冗余开销。
+
+### 验证
+- 在 `ReaderEngineTests` 与 `PurifyAndWebDAVSyncTests` 补充 `CTFramesetter` 缓存复用、协作式分页取消、`ReaderPageVisualKey` / `ReaderPaginationKey` 隔离、非阻塞字体缓存及 `ReaderViewModel` 邻章预分页与瞬时前后跨章翻页单元测试；版本号升级至 `1.4.2 (142)`。
+
 ## [1.4.1] - 2026-11-24
 
 ### 修复

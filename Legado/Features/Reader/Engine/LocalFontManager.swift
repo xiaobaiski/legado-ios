@@ -82,6 +82,7 @@ public final class LocalFontManager: @unchecked Sendable {
     private let fontsDirectory: URL
     private let registeredLock = NSLock()
     private var registeredFontsByPath: [String: [ImportedFont]] = [:]
+    private var hasScannedDirectory = false
 
     public init(
         fileManager: FileManager = .default,
@@ -122,12 +123,30 @@ public final class LocalFontManager: @unchecked Sendable {
             loaded.append(contentsOf: registerFontFile(at: url))
         }
         pruneStaleCacheEntries(keeping: activePaths)
+        registeredLock.lock()
+        hasScannedDirectory = true
+        registeredLock.unlock()
         return loaded.sorted { $0.displayName.localizedStandardCompare($1.displayName) == .orderedAscending }
     }
 
     /// 获取全部已导入字体列表（自动发现通过文件 App 拖入的新字体）
     public func listImportedFonts() -> [ImportedFont] {
         registerAllStoredFonts()
+    }
+
+    /// 是否已完成至少一次字体目录磁盘扫描
+    public var hasScannedStoredFonts: Bool {
+        registeredLock.lock()
+        defer { registeredLock.unlock() }
+        return hasScannedDirectory
+    }
+
+    /// 零磁盘 I/O 读取内存中已缓存的导入字体列表（用于主线程首屏瞬间渲染）
+    public func cachedImportedFonts() -> [ImportedFont] {
+        registeredLock.lock()
+        let snapshot = registeredFontsByPath.values.flatMap { $0 }
+        registeredLock.unlock()
+        return snapshot.sorted { $0.displayName.localizedStandardCompare($1.displayName) == .orderedAscending }
     }
 
     /// 实时枚举当前设备真实存在的内置字体（进程内缓存，优先排布常用中文/衬线字体）

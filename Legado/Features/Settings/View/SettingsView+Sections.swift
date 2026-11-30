@@ -223,7 +223,7 @@ extension SettingsView {
             HStack {
                 Text("版本")
                 Spacer()
-                let version = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.4.1"
+                let version = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.4.2"
                 Text("\(version) (iOS 18+ 纯净阅读版)")
                     .foregroundStyle(.secondary)
             }

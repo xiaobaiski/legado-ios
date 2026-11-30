@@ -215,7 +215,7 @@ public struct WebDAVBackupBundle: Codable, Sendable {
     public init(
         version: Int = 2,
         backupTime: Date = Date(),
-        appVersion: String = "1.4.1",
+        appVersion: String = "1.4.2",
         books: [Book] = [],
         replaceRules: [ReplaceRule] = [],
         txtTocRules: [TxtTocRule]? = nil,

@@ -76,32 +76,132 @@ extension ReaderConfig {
         Font(resolvedUIFont(size: size, isBold: isBold))
     }
 
+    /// 仅包含影响正文与页眉页脚绘制结果的视觉字段（过滤亮度、护眼暖光、翻页速度与交互偏好）
+    public var pageVisualKey: ReaderPageVisualKey {
+        ReaderPageVisualKey(config: self)
+    }
+
+    /// 仅包含影响 CoreText 分页与正文章节切分的排版字段
+    public var paginationKey: ReaderPaginationKey {
+        ReaderPaginationKey(config: self)
+    }
+
     /// 判断变更是否影响排版分页（用于决定是否需要重新执行 CoreText 分页）
     public func requiresRepagination(comparedTo other: ReaderConfig) -> Bool {
-        typographyChanged(comparedTo: other) || layoutChanged(comparedTo: other)
+        paginationKey != other.paginationKey
     }
+}
 
-    private func typographyChanged(comparedTo other: ReaderConfig) -> Bool {
-        let metricsDiffer = fontSize != other.fontSize || lineSpacing != other.lineSpacing
-            || paragraphSpacing != other.paragraphSpacing || letterSpacing != other.letterSpacing
-            || paragraphIndent != other.paragraphIndent || isTextJustified != other.isTextJustified
-        let typefaceDiffer = isBoldFont != other.isBoldFont || fontWeight != other.fontWeight
-            || fontFamily != other.fontFamily || customFontName != other.customFontName
-        return metricsDiffer || typefaceDiffer
+/// 隔离亮度/暖光/按键等非画面重绘参数，避免拖动滑块触发全量 SwiftUI/UIKit 重绘
+public struct ReaderPageVisualKey: Equatable, Hashable, Sendable {
+    public let fontFamily: ReaderFontFamily
+    public let customFontName: String?
+    public let fontSize: CGFloat
+    public let fontWeight: ReaderFontWeight
+    public let isBoldFont: Bool
+    public let lineSpacing: CGFloat
+    public let paragraphSpacing: CGFloat
+    public let letterSpacing: CGFloat
+    public let paragraphIndent: Int
+    public let isTextJustified: Bool
+    public let theme: ReaderTheme
+    public let customBackgroundHex: String
+    public let customTextHex: String
+    public let leftMargin: CGFloat
+    public let rightMargin: CGFloat
+    public let topMargin: CGFloat
+    public let bottomMargin: CGFloat
+    public let showHeader: Bool
+    public let showFooter: Bool
+    public let showHeaderDivider: Bool
+    public let showFooterDivider: Bool
+    public let titleStyle: ChapterTitleStyleConfig
+    public let tipConfig: HeaderFooterTipConfig
+    public let chineseConversion: ChineseConversionMode
+
+    public init(config: ReaderConfig) {
+        self.fontFamily = config.fontFamily
+        self.customFontName = config.customFontName
+        self.fontSize = config.fontSize
+        self.fontWeight = config.fontWeight
+        self.isBoldFont = config.isBoldFont
+        self.lineSpacing = config.lineSpacing
+        self.paragraphSpacing = config.paragraphSpacing
+        self.letterSpacing = config.letterSpacing
+        self.paragraphIndent = config.paragraphIndent
+        self.isTextJustified = config.isTextJustified
+        self.theme = config.theme
+        self.customBackgroundHex = config.customBackgroundHex
+        self.customTextHex = config.customTextHex
+        self.leftMargin = config.leftMargin
+        self.rightMargin = config.rightMargin
+        self.topMargin = config.topMargin
+        self.bottomMargin = config.bottomMargin
+        self.showHeader = config.showHeader
+        self.showFooter = config.showFooter
+        self.showHeaderDivider = config.showHeaderDivider
+        self.showFooterDivider = config.showFooterDivider
+        self.titleStyle = config.titleStyle
+        self.tipConfig = config.tipConfig
+        self.chineseConversion = config.chineseConversion
     }
+}
 
-    private func layoutChanged(comparedTo other: ReaderConfig) -> Bool {
-        let marginsDiffer = leftMargin != other.leftMargin || rightMargin != other.rightMargin
-            || topMargin != other.topMargin || bottomMargin != other.bottomMargin
-        let chromeDiffer = showHeader != other.showHeader || showFooter != other.showFooter
-            || showHeaderDivider != other.showHeaderDivider || showFooterDivider != other.showFooterDivider
-            || titleStyle != other.titleStyle || tipConfig.tipFontSize != other.tipConfig.tipFontSize
-        let contentModeDiffer = chineseConversion != other.chineseConversion
-            || enableIPadDualPage != other.enableIPadDualPage
-            || enableReplaceRule != other.enableReplaceRule
-            || removeSameTitle != other.removeSameTitle
-            || reSegment != other.reSegment
-            || (pageTurnMode == .scroll) != (other.pageTurnMode == .scroll)
-        return marginsDiffer || chromeDiffer || contentModeDiffer
+/// 仅追踪真正改变正文分页边界的排版与净化参数
+public struct ReaderPaginationKey: Equatable, Hashable, Sendable {
+    public let fontFamily: ReaderFontFamily
+    public let customFontName: String?
+    public let fontSize: CGFloat
+    public let fontWeight: ReaderFontWeight
+    public let isBoldFont: Bool
+    public let lineSpacing: CGFloat
+    public let paragraphSpacing: CGFloat
+    public let letterSpacing: CGFloat
+    public let paragraphIndent: Int
+    public let isTextJustified: Bool
+    public let leftMargin: CGFloat
+    public let rightMargin: CGFloat
+    public let topMargin: CGFloat
+    public let bottomMargin: CGFloat
+    public let showHeader: Bool
+    public let showFooter: Bool
+    public let showHeaderDivider: Bool
+    public let showFooterDivider: Bool
+    public let titleStyle: ChapterTitleStyleConfig
+    public let tipFontSize: CGFloat
+    public let chineseConversion: ChineseConversionMode
+    public let enableIPadDualPage: Bool
+    public let enableReplaceRule: Bool
+    public let removeSameTitle: Bool
+    public let reSegment: Bool
+    public let isScrollMode: Bool
+
+    public init(config: ReaderConfig) {
+        self.fontFamily = config.fontFamily
+        self.customFontName = config.customFontName
+        self.fontSize = config.fontSize
+        self.fontWeight = config.fontWeight
+        self.isBoldFont = config.isBoldFont
+        self.lineSpacing = config.lineSpacing
+        self.paragraphSpacing = config.paragraphSpacing
+        self.letterSpacing = config.letterSpacing
+        self.paragraphIndent = config.paragraphIndent
+        self.isTextJustified = config.isTextJustified
+        self.leftMargin = config.leftMargin
+        self.rightMargin = config.rightMargin
+        self.topMargin = config.topMargin
+        self.bottomMargin = config.bottomMargin
+        self.showHeader = config.showHeader
+        self.showFooter = config.showFooter
+        self.showHeaderDivider = config.showHeaderDivider
+        self.showFooterDivider = config.showFooterDivider
+        self.titleStyle = config.titleStyle
+        self.tipFontSize = config.tipConfig.tipFontSize
+        self.chineseConversion = config.chineseConversion
+        self.enableIPadDualPage = config.enableIPadDualPage
+        self.enableReplaceRule = config.enableReplaceRule
+        self.removeSameTitle = config.removeSameTitle
+        self.reSegment = config.reSegment
+        self.isScrollMode = config.pageTurnMode == .scroll
     }
 }

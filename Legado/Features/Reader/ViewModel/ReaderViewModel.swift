@@ -18,6 +18,13 @@ public final class ReaderViewModel: BaseMVIViewModel<ReaderState, ReaderIntent, 
     nonisolated(unsafe) var remoteSyncTask: Task<Void, Never>?
     nonisolated(unsafe) var loadBookmarksTask: Task<Void, Never>?
     nonisolated(unsafe) var scrollSaveTask: Task<Void, Never>?
+    nonisolated(unsafe) var prepaginateTask: Task<Void, Never>?
+    nonisolated(unsafe) var configSaveTask: Task<Void, Never>?
+    nonisolated(unsafe) var progressSaveTask: Task<Void, Never>?
+    nonisolated(unsafe) var fontRefreshTask: Task<Void, Never>?
+    nonisolated(unsafe) var warmPageTask: Task<Void, Never>?
+    var paginatedChapterCache: [ChapterPaginationCacheKey: CachedChapterEntry] = [:]
+    var rulesVersion = 0
     let realtimeSyncService: WebDAVRealtimeSyncService?
     let explicitInitialChapterIndex: Int?
     var pendingRestoreOffset: Int?
@@ -32,6 +39,11 @@ public final class ReaderViewModel: BaseMVIViewModel<ReaderState, ReaderIntent, 
         remoteSyncTask?.cancel()
         loadBookmarksTask?.cancel()
         scrollSaveTask?.cancel()
+        prepaginateTask?.cancel()
+        configSaveTask?.cancel()
+        progressSaveTask?.cancel()
+        fontRefreshTask?.cancel()
+        warmPageTask?.cancel()
     }
 
     public init(
@@ -74,10 +86,13 @@ public final class ReaderViewModel: BaseMVIViewModel<ReaderState, ReaderIntent, 
             config: ReaderConfigStore.load(),
             isHUDVisible: showHUDInitially,
             isLoading: true,
-            importedFonts: LocalFontManager.shared.listImportedFonts()))
+            importedFonts: LocalFontManager.shared.cachedImportedFonts()))
 
         loadTocAndStartReading()
         loadBookmarks()
+        if !LocalFontManager.shared.hasScannedStoredFonts {
+            refreshImportedFontsAsync()
+        }
     }
 
     override public func send(_ intent: ReaderIntent) {
@@ -103,57 +118,52 @@ public final class ReaderViewModel: BaseMVIViewModel<ReaderState, ReaderIntent, 
             handleBookmarkIntent(intent)
         }
     }
+}
 
-    private func handleNavigationIntent(_ intent: ReaderIntent) {
+private extension ReaderViewModel {
+    func handleNavigationIntent(_ intent: ReaderIntent) {
         switch intent {
         case let .loadChapter(index):
-            navigationGeneration += 1
-            pendingRestoreOffset = nil
-            pendingTargetPageIndex = 0
+            resetNavigationTracking(targetOffset: nil, targetPage: 0)
             loadChapterContent(chapterIndex: index, targetPageIndex: 0)
-            if state.isAutoPaging { restartAutoPageTimer() }
 
         case let .jumpToChapterAndOffset(chapterIndex, matchOffset):
-            navigationGeneration += 1
-            pendingRestoreOffset = matchOffset
-            pendingTargetPageIndex = nil
+            resetNavigationTracking(targetOffset: matchOffset, targetPage: nil)
             loadChapterContent(chapterIndex: chapterIndex, targetPageIndex: 0, targetOffset: matchOffset)
-            if state.isAutoPaging { restartAutoPageTimer() }
 
         case .nextPage:
-            navigationGeneration += 1
-            pendingRestoreOffset = nil
-            pendingTargetPageIndex = nil
+            resetNavigationTracking(targetOffset: nil, targetPage: nil)
             handleNextPage()
-            if state.isAutoPaging { restartAutoPageTimer() }
 
         case .prevPage:
-            navigationGeneration += 1
-            pendingRestoreOffset = nil
-            pendingTargetPageIndex = nil
+            resetNavigationTracking(targetOffset: nil, targetPage: nil)
             handlePrevPage()
-            if state.isAutoPaging { restartAutoPageTimer() }
 
         case let .jumpToPage(index):
-            if index >= 0, index < state.pages.count {
-                navigationGeneration += 1
-                pendingRestoreOffset = nil
-                pendingTargetPageIndex = nil
-                updateState { $0.currentPageIndex = index }
-                saveReadingProgress()
-                emitHapticIfEnabled()
-                if state.isAutoPaging { restartAutoPageTimer() }
-            }
+            guard index >= 0, index < state.pages.count else { return }
+            resetNavigationTracking(targetOffset: nil, targetPage: nil)
+            applyInChapterPageChange(to: index)
+            emitHapticIfEnabled()
 
         case let .syncScrollOffset(offset):
             handleSyncScrollOffset(offset)
+            return
 
         default:
-            break
+            return
+        }
+        if state.isAutoPaging {
+            restartAutoPageTimer()
         }
     }
 
-    private func handleHUDIntent(_ intent: ReaderIntent) {
+    func resetNavigationTracking(targetOffset: Int?, targetPage: Int?) {
+        navigationGeneration += 1
+        pendingRestoreOffset = targetOffset
+        pendingTargetPageIndex = targetPage
+    }
+
+    func handleHUDIntent(_ intent: ReaderIntent) {
         switch intent {
         case .toggleHUD:
             updateState { $0.isHUDVisible.toggle() }
@@ -180,7 +190,7 @@ public final class ReaderViewModel: BaseMVIViewModel<ReaderState, ReaderIntent, 
         }
     }
 
-    private func handleConfigIntent(_ intent: ReaderIntent) {
+    func handleConfigIntent(_ intent: ReaderIntent) {
         switch intent {
         case .openConfig:
             updateState { $0.isConfigSheetVisible = true }
@@ -210,6 +220,9 @@ public final class ReaderViewModel: BaseMVIViewModel<ReaderState, ReaderIntent, 
         }
     }
 
+}
+
+extension ReaderViewModel {
     func loadChapterContent(
         chapterIndex: Int,
         targetPageIndex: Int,
@@ -227,15 +240,31 @@ public final class ReaderViewModel: BaseMVIViewModel<ReaderState, ReaderIntent, 
         let defaultBounds = CGRect(x: 0, y: 0, width: 393, height: 852)
         let layoutBounds = hasRealBounds ? state.screenBounds : defaultBounds
         let engine = textLayoutEngine
+        let cacheKey = makeCacheKey(
+            chapterIndex: chapterIndex,
+            chapterUrl: chapter.url,
+            bounds: layoutBounds,
+            config: configSnapshot)
 
         pendingRestoreOffset = targetOffset
         pendingTargetPageIndex = targetOffset == nil ? targetPageIndex : nil
 
+        if let cached = paginatedChapterCache[cacheKey] {
+            applyLoadedPages(LoadedPagesBatch(
+                pages: cached.pages,
+                fullText: cached.fullText,
+                chapterIndex: chapterIndex,
+                targetOffset: targetOffset,
+                targetPageIndex: targetPageIndex,
+                hasRealBounds: hasRealBounds,
+                persistProgress: persistProgress))
+            preloadNextChapterIfAvailable(after: chapterIndex, origin: bookOrigin)
+            prepaginateAdjacentChapters(around: chapterIndex)
+            return
+        }
+
         updateState {
             $0.isLoading = true
-            if $0.currentChapterIndex != chapterIndex {
-                $0.pages = []
-            }
             $0.currentChapterIndex = chapterIndex
         }
 
@@ -260,17 +289,21 @@ public final class ReaderViewModel: BaseMVIViewModel<ReaderState, ReaderIntent, 
                     config: configSnapshot,
                     bookName: bookName,
                     bookOrigin: bookOrigin)
-                let pages = await Self.computePaginatedPages(input)
-                guard !Task.isCancelled else { return }
+                guard let entry = await Self.computePaginatedEntry(input), !Task.isCancelled else {
+                    return
+                }
 
-                self.applyLoadedPages(
-                    pages,
-                    forChapterIndex: chapterIndex,
+                self.storeCachedEntry(entry, forKey: cacheKey)
+                self.applyLoadedPages(LoadedPagesBatch(
+                    pages: entry.pages,
+                    fullText: entry.fullText,
+                    chapterIndex: chapterIndex,
                     targetOffset: targetOffset,
                     targetPageIndex: targetPageIndex,
                     hasRealBounds: hasRealBounds,
-                    persistProgress: persistProgress)
+                    persistProgress: persistProgress))
                 self.preloadNextChapterIfAvailable(after: chapterIndex, origin: bookOrigin)
+                self.prepaginateAdjacentChapters(around: chapterIndex)
             } catch {
                 guard !Task.isCancelled else { return }
                 self.updateState { state in
@@ -282,7 +315,7 @@ public final class ReaderViewModel: BaseMVIViewModel<ReaderState, ReaderIntent, 
         }
     }
 
-    private func handleMissingLocalChapterIfNeeded(chapter: Chapter, content: String) -> Bool {
+    func handleMissingLocalChapterIfNeeded(chapter: Chapter, content: String) -> Bool {
         guard state.book.isLocalFile,
               content.isEmpty,
               !chapter.isVolume,
@@ -293,18 +326,18 @@ public final class ReaderViewModel: BaseMVIViewModel<ReaderState, ReaderIntent, 
         updateState { state in
             state.isLoading = false
             state.pages = []
+            state.chapterFullText = ""
             state.toastMessage = message
         }
         emitEffect(.showToast(message))
         return true
     }
 
-    private func handleNextPage() {
+    func handleNextPage() {
         let step = state.config.isDualPageActive(for: state.screenBounds) ? 2 : 1
         let alignedCurrent = step == 2 ? (state.currentPageIndex - state.currentPageIndex % 2) : state.currentPageIndex
         if alignedCurrent + step < state.pages.count {
-            updateState { $0.currentPageIndex = alignedCurrent + step }
-            saveReadingProgress()
+            applyInChapterPageChange(to: alignedCurrent + step)
             emitHapticIfEnabled()
         } else if state.currentChapterIndex + 1 < state.chapters.count {
             loadChapterContent(chapterIndex: state.currentChapterIndex + 1, targetPageIndex: 0)
@@ -314,16 +347,14 @@ public final class ReaderViewModel: BaseMVIViewModel<ReaderState, ReaderIntent, 
         }
     }
 
-    private func handlePrevPage() {
+    func handlePrevPage() {
         let step = state.config.isDualPageActive(for: state.screenBounds) ? 2 : 1
         let alignedCurrent = step == 2 ? (state.currentPageIndex - state.currentPageIndex % 2) : state.currentPageIndex
         if alignedCurrent - step >= 0 {
-            updateState { $0.currentPageIndex = alignedCurrent - step }
-            saveReadingProgress()
+            applyInChapterPageChange(to: alignedCurrent - step)
             emitHapticIfEnabled()
         } else if alignedCurrent > 0 {
-            updateState { $0.currentPageIndex = 0 }
-            saveReadingProgress()
+            applyInChapterPageChange(to: 0)
             emitHapticIfEnabled()
         } else if state.currentChapterIndex > 0 {
             loadChapterContent(chapterIndex: state.currentChapterIndex - 1, targetPageIndex: Int.max)

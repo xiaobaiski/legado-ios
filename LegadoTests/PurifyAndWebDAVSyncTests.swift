@@ -1742,6 +1742,101 @@ struct PurifyAndWebDAVSyncTests {
         #expect(loaded.count == 2)
         #expect(Set(loaded.map(\.id)).count == 2)
     }
+
+    @Test("ReaderViewModel Pre-Paginates Adjacent Chapters for Instant Cross-Chapter Turns")
+    @MainActor
+    func readerViewModelAdjacentPrepaginationAndInstantChapterTurns() async throws {
+        let originalConfig = ReaderConfigStore.load()
+        var baselineConfig = ReaderConfig.defaultConfig
+        baselineConfig.isHapticEnabled = false
+        ReaderConfigStore.save(baselineConfig)
+        defer { ReaderConfigStore.save(originalConfig) }
+
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("ReaderPreloadVM_\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let provider = ModelContainerProvider(inMemory: true)
+        let bookRepo = BookRepositoryImpl(modelContainer: provider.container)
+        let cacheRepo = BookCacheRepositoryImpl(baseDirectory: tempDir)
+
+        let bookUrl = "local://vm-preload-book"
+        let ch0Body = Array(repeating: "第一章用于验证多页预分页与无缝跨章翻页的长段落文本。", count: 90).joined(separator: "\n")
+        let ch1Body = Array(repeating: "第二章正文内容用于验证向前和向后瞬时切换不闪烁。", count: 70).joined(separator: "\n")
+        let ch2Body = "第三章末尾短正文内容。"
+        let chapters = [
+            Chapter(url: "\(bookUrl)#0", title: "第一章 启程", bookUrl: bookUrl, index: 0, isCached: true),
+            Chapter(url: "\(bookUrl)#1", title: "第二章 远航", bookUrl: bookUrl, index: 1, isCached: true),
+            Chapter(url: "\(bookUrl)#2", title: "第三章 终章", bookUrl: bookUrl, index: 2, isCached: true),
+        ]
+        let book = Book(
+            bookUrl: bookUrl,
+            origin: "local",
+            originName: "本地书籍",
+            name: "预分页测试",
+            author: "测试员",
+            totalChapterNum: 3)
+        try await bookRepo.saveBook(book)
+        try await bookRepo.saveChapters(chapters, for: bookUrl)
+        try cacheRepo.saveChapterContent(bookUrl: bookUrl, index: 0, content: ch0Body)
+        try cacheRepo.saveChapterContent(bookUrl: bookUrl, index: 1, content: ch1Body)
+        try cacheRepo.saveChapterContent(bookUrl: bookUrl, index: 2, content: ch2Body)
+
+        let vm = ReaderViewModel(
+            book: book,
+            initialChapterIndex: 0,
+            getChapterContentUseCase: GetChapterContentUseCase(cacheRepository: cacheRepo),
+            getBookTocUseCase: GetBookTocUseCase(bookRepository: bookRepo),
+            bookRepository: bookRepo)
+        vm.send(.updateScreenBounds(CGRect(x: 0, y: 0, width: 393, height: 852)))
+
+        for _ in 0 ..< 400 {
+            if !vm.state.isLoading && !vm.state.pages.isEmpty && vm.state.nextChapterHeadPage != nil {
+                break
+            }
+            try await Task.sleep(nanoseconds: 25_000_000)
+        }
+
+        let ch0Count = vm.state.pages.count
+        #expect(ch0Count > 1)
+        #expect(vm.state.nextChapterHeadPage?.chapterIndex == 1)
+        #expect(vm.state.nextChapterPageCount >= 1)
+
+        for _ in 0 ..< ch0Count {
+            vm.send(.nextPage)
+        }
+
+        #expect(vm.state.currentChapterIndex == 1)
+        #expect(vm.state.currentPageIndex == 0)
+        #expect(vm.state.isLoading == false)
+        #expect(vm.state.prevChapterTailPage?.chapterIndex == 0)
+        #expect(vm.state.prevChapterPageCount == ch0Count)
+
+        vm.send(.prevPage)
+        #expect(vm.state.currentChapterIndex == 0)
+        #expect(vm.state.currentPageIndex == ch0Count - 1)
+        #expect(vm.state.isLoading == false)
+
+        let revBeforeBrightness = vm.state.contentRevision
+        var brightnessOnly = vm.state.config
+        brightnessOnly.followSystemBrightness = false
+        brightnessOnly.customBrightness = 0.35
+        vm.send(.updateConfig(brightnessOnly))
+        #expect(vm.state.contentRevision == revBeforeBrightness)
+
+        var largerFont = brightnessOnly
+        largerFont.fontSize += 4
+        vm.send(.updateConfig(largerFont))
+        for _ in 0 ..< 200 {
+            if vm.state.contentRevision > revBeforeBrightness {
+                break
+            }
+            try await Task.sleep(nanoseconds: 25_000_000)
+        }
+        #expect(vm.state.contentRevision > revBeforeBrightness)
+        #expect(!vm.state.pages.isEmpty)
+    }
 }
 
 private final class MockWebDAVSecretStore: WebDAVSecretStore, @unchecked Sendable {

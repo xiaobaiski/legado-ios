@@ -42,7 +42,7 @@ public final class BackupToWebDAVUseCase: @unchecked Sendable {
         let bookmarks = try await loadBookmarks()
         let groups = (try? await bookGroupRepository?.getGroups()) ?? []
         let configJson = readerConfigExporter()
-        let appVersion = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.4.1"
+        let appVersion = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.4.2"
 
         return WebDAVBackupBundle(
             version: 2,
@@ -212,7 +212,7 @@ private extension BackupToWebDAVUseCase {
         let bookFiles = options.syncBookFiles
             ? mergeBookFileEntries(uploaded: uploadedEntries, existing: remoteBundle?.bookFiles)
             : remoteBundle?.bookFiles
-        let appVersion = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.4.1"
+        let appVersion = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.4.2"
 
         return WebDAVBackupBundle(
             version: 2,

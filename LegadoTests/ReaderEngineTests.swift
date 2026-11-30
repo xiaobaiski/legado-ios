@@ -367,4 +367,63 @@ struct ReaderEngineTests {
         #expect(decoded.progressBarBehavior == .page)
         #expect(decoded.eyeProtectionWarmth == 0.25)
     }
+
+    @Test("Test Framesetter Cache, Cancellation, Visual Keys and Non-Blocking Font Cache")
+    func framesetterCacheVisualKeysAndFontCache() {
+        let engine = TextLayoutEngine.shared
+        engine.clearRenderCache()
+        let config = ReaderConfig.defaultConfig
+        let first = engine.cachedFramesetter(
+            content: "第一段用于验证 CoreText Framesetter 缓存命中逻辑。",
+            titlePrefixLength: 0,
+            config: config)
+        let second = engine.cachedFramesetter(
+            content: "第一段用于验证 CoreText Framesetter 缓存命中逻辑。",
+            titlePrefixLength: 0,
+            config: config)
+        #expect(first != nil)
+        #expect(second != nil)
+        if let first, let second {
+            #expect((first as AnyObject) === (second as AnyObject))
+        }
+
+        let cancelledPages = engine.paginate(
+            chapterTitle: "取消测试",
+            content: String(repeating: "用于测试协作式取消的长段落文本。\n", count: 40),
+            chapterIndex: 0,
+            bounds: CGRect(x: 0, y: 0, width: 393, height: 852),
+            config: config,
+            shouldCancel: { true })
+        #expect(cancelledPages.isEmpty)
+
+        var interactionOnly = config
+        interactionOnly.customBrightness = 0.2
+        interactionOnly.eyeProtectionWarmth = 0.4
+        interactionOnly.autoScrollSpeed = 100
+        interactionOnly.volumeKeyPageTurn = false
+        #expect(interactionOnly.pageVisualKey == config.pageVisualKey)
+        #expect(interactionOnly.paginationKey == config.paginationKey)
+        #expect(!interactionOnly.requiresRepagination(comparedTo: config))
+
+        var themeOnly = config
+        themeOnly.applyTheme(.dark)
+        #expect(themeOnly.pageVisualKey != config.pageVisualKey)
+        #expect(themeOnly.paginationKey == config.paginationKey)
+        #expect(!themeOnly.requiresRepagination(comparedTo: config))
+
+        var fontLarger = config
+        fontLarger.fontSize += 3
+        #expect(fontLarger.pageVisualKey != config.pageVisualKey)
+        #expect(fontLarger.paginationKey != config.paginationKey)
+        #expect(fontLarger.requiresRepagination(comparedTo: config))
+
+        let tempFontsDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("TestCachedFonts_\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tempFontsDir) }
+        let manager = LocalFontManager(fontsDirectory: tempFontsDir)
+        #expect(!manager.hasScannedStoredFonts)
+        #expect(manager.cachedImportedFonts().isEmpty)
+        _ = manager.listImportedFonts()
+        #expect(manager.hasScannedStoredFonts)
+    }
 }
