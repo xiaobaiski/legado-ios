@@ -304,7 +304,7 @@ public struct ReaderConfig: Equatable, Codable, Sendable {
         self.tapZoneConfig = tapZoneConfig
     }
 
-    private enum CodingKeys: String, CodingKey {
+    enum CodingKeys: String, CodingKey {
         case fontSize, lineSpacing, paragraphSpacing, letterSpacing, paragraphIndent
         case isTextJustified, isBoldFont, fontWeight, fontFamily, customFontName, customFontDisplayName
         case theme, customBackgroundHex, customTextHex, eyeProtectionWarmth

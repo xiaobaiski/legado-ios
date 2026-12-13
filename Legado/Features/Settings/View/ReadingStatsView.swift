@@ -2,13 +2,11 @@ import SwiftUI
 
 /// 阅读统计与阅读时长记录页面（对标 Legado「阅读记录」，遵循 MVI 单向数据流）
 public struct ReadingStatsView: View {
-    @StateObject private var viewModel: ReadingStatsViewModel
+    @StateObject private var viewModel = ReadingStatsViewModel()
     @State private var isShowingClearAlert = false
     @State private var hapticTrigger = false
 
-    public init(viewModel: @autoclosure @escaping () -> ReadingStatsViewModel = ReadingStatsViewModel()) {
-        _viewModel = StateObject(wrappedValue: viewModel())
-    }
+    public init() {}
 
     public var body: some View {
         Group {

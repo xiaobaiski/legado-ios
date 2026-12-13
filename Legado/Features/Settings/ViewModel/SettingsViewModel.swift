@@ -188,6 +188,16 @@ public final class SettingsViewModel: BaseMVIViewModel<SettingsState, SettingsIn
             emitEffect(.showToast("已恢复默认阅读排版与偏好"))
             emitEffect(.hapticFeedback)
 
+        case .notifyRulesChanged:
+            realtimeSyncService?.scheduleRulesPush()
+
+        default:
+            handleFontIntent(intent)
+        }
+    }
+
+    private func handleFontIntent(_ intent: SettingsIntent) {
+        switch intent {
         case let .importLocalFonts(urls):
             handleImportLocalFonts(urls: urls)
 
@@ -206,9 +216,6 @@ public final class SettingsViewModel: BaseMVIViewModel<SettingsState, SettingsIn
 
         case let .deleteLocalFont(font):
             handleDeleteLocalFont(font)
-
-        case .notifyRulesChanged:
-            realtimeSyncService?.scheduleRulesPush()
 
         default:
             break

@@ -200,15 +200,16 @@ extension ReaderViewModel {
             if fontsChanged {
                 self.updateState { $0.importedFonts = fonts }
             }
-            if let customName = self.state.config.customFontName, !customName.isEmpty,
-               (self.pendingCustomFontNameToCheck == customName
-                   || (fontsChanged && fonts.contains { $0.postScriptName == customName })),
-               UIFont(name: customName, size: 16) != nil {
-                self.pendingCustomFontNameToCheck = nil
-                self.paginatedChapterCache.removeAll()
-                self.textLayoutEngine.clearRenderCache()
-                if !self.state.pages.isEmpty || self.loadChapterTask != nil {
-                    self.repaginateCurrentChapter()
+            if let customName = self.state.config.customFontName, !customName.isEmpty {
+                let isPendingMatch = self.pendingCustomFontNameToCheck == customName
+                let didDiscoverFont = fontsChanged && fonts.contains { $0.postScriptName == customName }
+                if isPendingMatch || didDiscoverFont, UIFont(name: customName, size: 16) != nil {
+                    self.pendingCustomFontNameToCheck = nil
+                    self.paginatedChapterCache.removeAll()
+                    self.textLayoutEngine.clearRenderCache()
+                    if !self.state.pages.isEmpty || self.loadChapterTask != nil {
+                        self.repaginateCurrentChapter()
+                    }
                 }
             }
         }

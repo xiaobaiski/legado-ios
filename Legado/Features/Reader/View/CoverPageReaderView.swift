@@ -322,16 +322,7 @@ private extension CoverPageReaderView {
         }
 
         if isAnimatingTurn {
-            let committedDir = finalizeInFlightTurn()
-            let crossedChapter = (committedDir == 1 && alignedCurrentIndex + pageStep >= pages.count)
-                || (committedDir == -1 && alignedCurrentIndex == 0)
-            if action == .nextPage && !crossedChapter {
-                onNextPage()
-            } else if action == .prevPage && !crossedChapter {
-                onPrevPage()
-            } else if action != .nextPage && action != .prevPage {
-                onTapLocation(xRatio, yRatio)
-            }
+            handleTapWhileAnimating(action: action, xRatio: xRatio, yRatio: yRatio)
             return
         }
 
@@ -355,6 +346,19 @@ private extension CoverPageReaderView {
             }
 
         default:
+            onTapLocation(xRatio, yRatio)
+        }
+    }
+
+    func handleTapWhileAnimating(action: TapZoneAction, xRatio: CGFloat, yRatio: CGFloat) {
+        let committedDir = finalizeInFlightTurn()
+        let isAtLastPage = alignedCurrentIndex + pageStep >= pages.count
+        let crossedChapter = (committedDir == 1 && isAtLastPage) || (committedDir == -1 && alignedCurrentIndex == 0)
+        if action == .nextPage && !crossedChapter {
+            onNextPage()
+        } else if action == .prevPage && !crossedChapter {
+            onPrevPage()
+        } else if action != .nextPage && action != .prevPage {
             onTapLocation(xRatio, yRatio)
         }
     }

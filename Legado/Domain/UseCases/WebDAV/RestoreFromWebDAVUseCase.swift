@@ -90,7 +90,7 @@ private extension RestoreFromWebDAVUseCase {
 
         let downloadedArchives = options.syncBookFiles
             ? try await downloadBookArchives(entries: bundle.bookFiles, config: config)
-            : (archives: [WebDAVLocalBookArchive](), bytes: 0, failedCount: 0)
+            : DownloadedArchivesBatch(archives: [], bytes: 0, failedCount: 0)
         let remoteProgressItems = options.syncProgress
             ? try await fetchRemoteProgressItems(config: config)
             : []
@@ -113,8 +113,10 @@ private extension RestoreFromWebDAVUseCase {
 
     func downloadBookArchives(
         entries: [WebDAVBookFileEntry]?,
-        config: WebDAVConfig) async throws -> (archives: [WebDAVLocalBookArchive], bytes: Int, failedCount: Int) {
-        guard let entries, !entries.isEmpty else { return ([], 0, 0) }
+        config: WebDAVConfig) async throws -> DownloadedArchivesBatch {
+        guard let entries, !entries.isEmpty else {
+            return DownloadedArchivesBatch(archives: [], bytes: 0, failedCount: 0)
+        }
         var archives: [WebDAVLocalBookArchive] = []
         var totalBytes = 0
         var failedCount = 0
@@ -139,7 +141,7 @@ private extension RestoreFromWebDAVUseCase {
                 failedCount += 1
             }
         }
-        return (archives, totalBytes, failedCount)
+        return DownloadedArchivesBatch(archives: archives, bytes: totalBytes, failedCount: failedCount)
     }
 
     func decodeBundle(from data: Data) throws -> WebDAVBackupBundle {
@@ -334,6 +336,12 @@ private extension RestoreFromWebDAVUseCase {
             try cacheRepo.saveChapterContent(bookUrl: targetBookUrl, index: item.index, content: item.content)
         }
     }
+}
+
+private struct DownloadedArchivesBatch {
+    let archives: [WebDAVLocalBookArchive]
+    let bytes: Int
+    let failedCount: Int
 }
 
 private struct DownloadedRestorePayload {
