@@ -225,13 +225,13 @@ public final class AppEnvironment: ObservableObject {
     /// 暂存外部“用 Legado 打开”的文件链接并在后台复制至安全临时区（防主线程卡顿、安全作用域过期与 Inbox 残留）
     public func enqueueExternalImport(_ url: URL) {
         let accessing = url.startAccessingSecurityScopedResource()
-        Task.detached(priority: .userInitiated) { [weak self] in
-            let staged = Self.stageExternalImportURL(url, accessingSecurityScope: accessing)
-            await MainActor.run {
-                guard let self else { return }
-                self.pendingExternalImportURLs.append(staged)
-                self.externalFileImportSubject.send(())
-            }
+        Task(priority: .userInitiated) { [weak self] in
+            let staged = await Task.detached(priority: .userInitiated) {
+                Self.stageExternalImportURL(url, accessingSecurityScope: accessing)
+            }.value
+            guard let self else { return }
+            self.pendingExternalImportURLs.append(staged)
+            self.externalFileImportSubject.send(())
         }
     }
 

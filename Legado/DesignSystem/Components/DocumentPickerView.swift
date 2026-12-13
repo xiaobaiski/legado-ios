@@ -66,7 +66,7 @@ public struct DocumentPickerView: UIViewControllerRepresentable {
             onCancel()
         }
 
-        private static func stagePickedFile(from sourceUrl: URL) -> URL {
+        private nonisolated static func stagePickedFile(from sourceUrl: URL) -> URL {
             let fileManager = FileManager.default
             let stagingDir = fileManager.temporaryDirectory
                 .appendingPathComponent("LegadoImportStaging/\(UUID().uuidString)", isDirectory: true)

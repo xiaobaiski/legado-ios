@@ -45,9 +45,7 @@ public final class WebDAVSyncCoordinator: @unchecked Sendable {
         for config: WebDAVConfig?,
         options: WebDAVSyncOptions,
         rulesUpdatedAt: Date?) async {
-        lock.lock()
-        let listeners = Array(restoreListeners.values)
-        lock.unlock()
+        let listeners = snapshotRestoreListeners()
         guard !listeners.isEmpty else { return }
         let targetKey = config.map(Self.coordinatorKey(for:))
         await MainActor.run {
@@ -67,15 +65,26 @@ public final class WebDAVSyncCoordinator: @unchecked Sendable {
         return try await operation()
     }
 
+    private func snapshotRestoreListeners() -> [RestoreListener] {
+        lock.lock()
+        let listeners = Array(restoreListeners.values)
+        lock.unlock()
+        return listeners
+    }
+
+    private func tryAcquireImmediately(key: String) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        guard !lockedKeys.contains(key) else { return false }
+        lockedKeys.insert(key)
+        return true
+    }
+
     private func acquire(key: String) async throws {
         try Task.checkCancellation()
-        lock.lock()
-        if !lockedKeys.contains(key) {
-            lockedKeys.insert(key)
-            lock.unlock()
+        if tryAcquireImmediately(key: key) {
             return
         }
-        lock.unlock()
 
         let waiterId = UUID()
         try await withTaskCancellationHandler {

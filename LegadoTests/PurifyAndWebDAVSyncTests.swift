@@ -4,7 +4,7 @@ import Foundation
 import SwiftData
 import Testing
 
-@Suite("Purify, Security and WebDAV Cloud Sync Suite")
+@Suite("Purify, Security and WebDAV Cloud Sync Suite", .serialized)
 struct PurifyAndWebDAVSyncTests {
 
     // MARK: - 文本净化与规则测试

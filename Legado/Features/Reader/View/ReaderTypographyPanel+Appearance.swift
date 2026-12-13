@@ -23,7 +23,7 @@ extension ReaderTypographyPanel {
 
             Slider(
                 value: throttledAppearanceBinding(
-                    get: { activeConfig.eyeProtectionWarmth },
+                    get: { $0.eyeProtectionWarmth },
                     set: { $0.eyeProtectionWarmth = $1 }),
                 in: 0 ... 0.45,
                 step: 0.05) { isEditing in
@@ -48,7 +48,7 @@ extension ReaderTypographyPanel {
 
             Slider(
                 value: throttledAppearanceBinding(
-                    get: { activeConfig.customBrightness },
+                    get: { $0.customBrightness },
                     set: {
                         $0.followSystemBrightness = false
                         $0.customBrightness = $1
