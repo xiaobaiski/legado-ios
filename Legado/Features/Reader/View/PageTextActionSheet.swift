@@ -3,6 +3,7 @@ import UIKit
 
 /// 阅读器当前页摘录、复制、批注书签与一键创建净化规则弹窗（对标 Legado 正文长按操作菜单）
 public struct PageTextActionSheet: View {
+    @Environment(\.colorScheme) private var colorScheme
     @Environment(\.dismiss) private var dismiss
     @State private var selectedExcerpt: String
     @State private var bookmarkNote = ""
@@ -15,18 +16,21 @@ public struct PageTextActionSheet: View {
     let bookName: String
     let onAddBookmarkWithNote: (_ excerpt: String, _ note: String) -> Void
     let onQuickPurifyRuleSaved: () -> Void
+    let onSaveQuickPurifyRule: ((_ target: String, _ replacement: String) -> Void)?
 
     public init(
         pageText: String,
         chapterTitle: String,
         bookName: String,
         onAddBookmarkWithNote: @escaping (_ excerpt: String, _ note: String) -> Void,
-        onQuickPurifyRuleSaved: @escaping () -> Void) {
+        onQuickPurifyRuleSaved: @escaping () -> Void,
+        onSaveQuickPurifyRule: ((_ target: String, _ replacement: String) -> Void)? = nil) {
         self.pageText = pageText
         self.chapterTitle = chapterTitle
         self.bookName = bookName
         self.onAddBookmarkWithNote = onAddBookmarkWithNote
         self.onQuickPurifyRuleSaved = onQuickPurifyRuleSaved
+        self.onSaveQuickPurifyRule = onSaveQuickPurifyRule
         let firstPara = pageText
             .components(separatedBy: .newlines)
             .map { $0.trimmingCharacters(in: CharacterSet(charactersIn: " \t\u{3000}")) }
@@ -48,6 +52,7 @@ public struct PageTextActionSheet: View {
                 copyAndBookmarkSection
                 quickPurifySection
             }
+            .scrollContentBackground(.hidden)
             .navigationTitle("正文摘录与净化")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
@@ -60,16 +65,23 @@ public struct PageTextActionSheet: View {
                 if let feedbackText {
                     Text(feedbackText)
                         .font(.footnote.weight(.medium))
-                        .foregroundStyle(.white)
+                        .foregroundStyle(.primary)
                         .padding(.horizontal, 16)
                         .padding(.vertical, 8)
-                        .background(Color.black.opacity(0.75))
+                        .background(.ultraThinMaterial)
                         .clipShape(Capsule(style: .continuous))
+                        .overlay(
+                            Capsule(style: .continuous)
+                                .stroke(
+                                    colorScheme == .dark ? Color.white.opacity(0.15) : Color.white.opacity(0.35),
+                                    lineWidth: 0.5))
+                        .shadow(color: .black.opacity(0.15), radius: 8, y: 4)
                         .padding(.bottom, 16)
                 }
             }
         }
         .presentationDetents([.medium, .large])
+        .presentationBackground(.ultraThinMaterial)
     }
 
     private var paragraphPickerSection: some View {
@@ -143,18 +155,22 @@ public struct PageTextActionSheet: View {
             Button {
                 let target = replaceTarget.trimmingCharacters(in: .whitespacesAndNewlines)
                 guard !target.isEmpty else { return }
-                let rule = ReplaceRule(
-                    name: "快捷净化：\(String(target.prefix(12)))",
-                    group: "快捷净化",
-                    pattern: target,
-                    replacement: replaceWith,
-                    scope: bookName,
-                    scopeTitle: false,
-                    scopeContent: true,
-                    isEnabled: true,
-                    isRegex: false)
-                _ = ReplaceRuleStore.shared.upsert(rule)
-                onQuickPurifyRuleSaved()
+                if let onSaveQuickPurifyRule {
+                    onSaveQuickPurifyRule(target, replaceWith)
+                } else {
+                    let rule = ReplaceRule(
+                        name: "快捷净化：\(String(target.prefix(12)))",
+                        group: "快捷净化",
+                        pattern: target,
+                        replacement: replaceWith,
+                        scope: bookName,
+                        scopeTitle: false,
+                        scopeContent: true,
+                        isEnabled: true,
+                        isRegex: false)
+                    _ = ReplaceRuleStore.shared.upsert(rule)
+                    onQuickPurifyRuleSaved()
+                }
                 showFeedback("已添加净化规则并立即重排")
             } label: {
                 Label("一键净化此词（仅对本书生效）", systemImage: "wand.and.stars")

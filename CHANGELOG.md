@@ -1,5 +1,34 @@
 # Changelog
 
+## [1.4.3] - 2026-12-13
+
+### 优化
+- **应用冷启动与全局 I/O 流畅性**：
+  - 将 `AppEnvironment` 启动字体扫描、样本书籍写入与外部文件“用 Legado 打开”拷贝暂存全部移出 `@MainActor`，异步完成后再发出导入事件并安全释放安全作用域权限；
+  - 将 `DocumentPickerView`、`SettingsViewModel`（缓存统计、清理、字体刷新与删除）及 `ReplaceRuleManageView` / `TxtTocRuleManageView`（规则导入与正则实时测试）迁至后台并发队列与防抖任务；`ReadRecordStore` 改由串行后台队列异步落盘。
+- **书架、目录、全文搜索与封面缓存加速**：
+  - `BookshelfState` 预计算 `displayedBooks`、`recentReadingBook` 与 `customGroupNames`，彻底移除视图每次重绘的全量排序过滤，并避免初始化与 `.onAppear` 重复查询及批量操作跨分组误删；
+  - `BookCoverImage` 新增有界负缓存（防止缺失封面反复触发磁盘探测）与按场景缩放像素阈值（默认 `240px`，详页 `480px`），命中同步内存缓存时跳过多余状态重绘；
+  - `BookDetailViewModel` / `BookTocSheet` 新增 150ms 防抖过滤与 `tocRevision` O(1) 刷新标记，停止从阅读器返回详情页时强制重新分章解析；`BookSearchContentViewModel` 增加命中批次聚合与撤回态防抖。
+- **阅读器渲染与手势响应升级**：
+  - `ReaderTypographyPanel` 对行距/段距/字距/边距滑块实施草稿缓冲，`ReaderDualPageSpreadView` 遵循 `Equatable` 减少整树重绘；
+  - `ReaderPageView` 将页眉页脚时间与电量拆分为独立实时子视图，离开阅读器自动关闭电池监听并对齐 `TextLayoutEngine` 标题繁简预转换与零长度帧防截断；
+  - `PageCurlReaderView` 补充 `willTransitionTo`、token 化转场锁及长按失败依赖，全面排查清理 SwiftLint 与编译器告警（`CharsetDetector`、`VolumeButtonHandler` 等），实现零警告构建。
+
+### 修复
+- **阅读核心链路修复**：
+  - 修复 `AutoScrollReaderView` 连续滚动超过 120 字符后回跳页首及异步加载后丢失页内精确恢复偏移的问题，完善所有弹窗与后台态下的自动滚动暂停判定；
+  - 修复 iPad 横屏在「滑动」模式下双页排版被错误拉宽且点击/滑动步进不一致的问题，同时修复「仿真」跨章哨兵接管与 `handleBoundaryPan` 并发滑屏跳章及失败章进度错乱；
+  - 修复 `CoverPageReaderView` iPad 双页跨章预览空白、高速连点吞输入及外部跳章未重置动画代次问题；
+  - 修复 `LocalFontManager` 批量导入多款字体时提前误删暂存目录，以及 `VolumeButtonHandler` 连按复位竞态与退出未释放 `AVAudioSession` 问题。
+- **书架详情与 WebDAV 云同步可靠性修复**：
+  - 修复在详情页移出本地书籍时异步删库未完成前即刷新书架或 `deinit` 中断删库导致残留“幽灵书”的问题；
+  - 修复 `RestoreFromWebDAVUseCase` 在 `rules_sync.json` 较新时丢失 `bookGroups` 分组，引入 `WebDAVSyncCoordinator` 串行门控与配置作用域恢复监听防竞态覆盖，`BackupToWebDAVUseCase` 支持指纹跳过未变更本地书籍归档上传；
+  - 修复 `BookmarkRepositoryImpl.updateBookMetadata` 改名后 `entity.id` 陈旧导致书签无法删除，以及 `BookCacheRepositoryImpl` 超长书名 URL 触发 APFS 255 字节文件名上限和 `GetChapterContentUseCase` 内存缓存未失效问题；阻止 WebDAV Keychain 失败时明文回落至 `UserDefaults` 并收敛自签名证书宿主校验范围。
+
+### 验证
+- 在 `ReaderEngineTests` 与 `PurifyAndWebDAVSyncTests` 补充编码探测与预转换标题、超长 `bookUrl` SHA-256 缓存键与内存索引失效、`WebDAV` 规则较新保留分组及增量跳过、书签改名主键同步与连续滚动页内偏移恢复等单元测试；版本号升级至 `1.4.3 (143)`。
+
 ## [1.4.2] - 2026-11-30
 
 ### 优化

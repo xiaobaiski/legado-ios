@@ -56,42 +56,57 @@ extension WebDAVRealtimeSyncService {
         guard let config = activeConfig(), config.syncOptions.realtimeSyncRules else {
             return false
         }
-        guard !hasPendingRulesPush, activeRulesPushTask == nil else {
+        guard activeRulesPushTask == nil, rulesDebounceTask == nil else {
             return false
         }
-        if !force {
-            guard Date().timeIntervalSince(lastRulesPullAt) >= globalPullCooldown else {
-                return false
-            }
+        if !force, Date().timeIntervalSince(lastRulesPullAt) < globalPullCooldown {
+            return false
         }
 
         beginSyncCycle()
         defer { endSyncCycle() }
 
-        let remoteBundle: WebDAVRulesBundle?
         do {
-            remoteBundle = try await fetchRemoteRulesBundleStrict(config: config)
+            return try await syncCoordinator.withExclusiveAccess(for: config) {
+                try await performPullRules(config: config)
+            }
         } catch {
+            if WebDAVClient.isCancellationError(error) || Task.isCancelled {
+                return false
+            }
             recordSyncFailure(error)
             return false
         }
+    }
 
+    private func performPullRules(config: WebDAVConfig) async throws -> Bool {
+        let remoteBundle = try await fetchRemoteRulesBundleStrict(config: config)
         lastRulesPullAt = Date()
-        guard let remote = remoteBundle else {
-            clearSyncError()
+
+        if let remote = remoteBundle,
+           remote.updatedAt.timeIntervalSince(localRulesUpdatedAt) > 0.5 {
+            applyRemoteRulesBundle(remote)
+            localRulesUpdatedAt = remote.updatedAt
+            hasPendingRulesPush = false
+            recordSyncSuccess("已同步规则与排版配置")
+            onRulesUpdated()
+            return true
+        }
+
+        if hasPendingRulesPush {
+            hasPendingRulesPush = false
+            do {
+                try await uploadCurrentLocalRules(config: config)
+                recordSyncSuccess("已上传规则与排版配置")
+            } catch {
+                hasPendingRulesPush = true
+                throw error
+            }
             return false
         }
 
-        guard remote.updatedAt.timeIntervalSince(localRulesUpdatedAt) > 0.5 else {
-            clearSyncError()
-            return false
-        }
-
-        applyRemoteRulesBundle(remote)
-        localRulesUpdatedAt = remote.updatedAt
-        recordSyncSuccess("已同步规则与排版配置")
-        onRulesUpdated()
-        return true
+        clearSyncError()
+        return false
     }
 
     private func startRulesDrainIfNeeded(useBackgroundTask: Bool) {
@@ -128,31 +143,47 @@ extension WebDAVRealtimeSyncService {
                 return
             }
 
-            hasPendingRulesPush = false
-            let timestamp = localRulesUpdatedAt == .distantPast ? Date() : localRulesUpdatedAt
-            let payload = WebDAVRulesBundle(
-                updatedAt: timestamp,
-                replaceRules: replaceRuleStore.loadRules(),
-                txtTocRules: txtTocRuleStore.loadRules(),
-                readerConfigJson: readerConfigExporter())
-
+            var didStartUpload = false
             do {
-                let encoder = JSONEncoder()
-                encoder.outputFormatting = [.sortedKeys]
-                encoder.dateEncodingStrategy = .iso8601
-                let data = try encoder.encode(payload)
-                try await webDAVClient.upload(
-                    data: data,
-                    filename: Self.rulesFileName,
-                    config: config,
-                    ensureDirectory: false)
-                recordSyncSuccess("已上传规则与排版配置")
+                try await syncCoordinator.withExclusiveAccess(for: config) {
+                    guard !Task.isCancelled, hasPendingRulesPush else { return }
+                    hasPendingRulesPush = false
+                    didStartUpload = true
+                    try await uploadCurrentLocalRules(config: config)
+                }
+                if didStartUpload {
+                    recordSyncSuccess("已上传规则与排版配置")
+                }
             } catch {
-                hasPendingRulesPush = true
+                if didStartUpload {
+                    hasPendingRulesPush = true
+                }
+                if WebDAVClient.isCancellationError(error) || Task.isCancelled {
+                    break
+                }
                 recordSyncFailure(error)
                 break
             }
         }
+    }
+
+    private func uploadCurrentLocalRules(config: WebDAVConfig) async throws {
+        let timestamp = localRulesUpdatedAt == .distantPast ? Date() : localRulesUpdatedAt
+        let payload = WebDAVRulesBundle(
+            updatedAt: timestamp,
+            replaceRules: replaceRuleStore.loadRules(),
+            txtTocRules: txtTocRuleStore.loadRules(),
+            readerConfigJson: readerConfigExporter())
+
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys]
+        encoder.dateEncodingStrategy = .iso8601
+        let data = try encoder.encode(payload)
+        try await webDAVClient.upload(
+            data: data,
+            filename: Self.rulesFileName,
+            config: config,
+            ensureDirectory: false)
     }
 
     private func fetchRemoteRulesBundleStrict(config: WebDAVConfig) async throws -> WebDAVRulesBundle? {

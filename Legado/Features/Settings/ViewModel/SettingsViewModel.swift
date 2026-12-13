@@ -4,17 +4,29 @@ import Foundation
 /// 系统设置 ViewModel (MVI 状态中枢)
 @MainActor
 public final class SettingsViewModel: BaseMVIViewModel<SettingsState, SettingsIntent, SettingsEffect> {
-    private let webDAVClient: WebDAVClient
-    private let backupUseCase: BackupToWebDAVUseCase
-    private let restoreUseCase: RestoreFromWebDAVUseCase
-    private let manageBookCacheUseCase: ManageBookCacheUseCase?
-    private let realtimeSyncService: WebDAVRealtimeSyncService?
-    private let onBookshelfUpdated: (@MainActor () -> Void)?
+    let webDAVClient: WebDAVClient
+    let backupUseCase: BackupToWebDAVUseCase
+    let restoreUseCase: RestoreFromWebDAVUseCase
+    let manageBookCacheUseCase: ManageBookCacheUseCase?
+    let realtimeSyncService: WebDAVRealtimeSyncService?
+    let onBookshelfUpdated: (@MainActor () -> Void)?
     private var cancellables = Set<AnyCancellable>()
-    nonisolated(unsafe) private var saveConfigTask: Task<Void, Never>?
+    nonisolated(unsafe) var saveConfigTask: Task<Void, Never>?
+    nonisolated(unsafe) var pendingConfigToFlush: WebDAVConfig?
+    nonisolated(unsafe) var webDAVTask: Task<Void, Never>?
+    nonisolated(unsafe) var cacheTask: Task<Void, Never>?
+    nonisolated(unsafe) var fontTask: Task<Void, Never>?
+    nonisolated(unsafe) var readerRefreshTask: Task<Void, Never>?
 
     deinit {
         saveConfigTask?.cancel()
+        webDAVTask?.cancel()
+        cacheTask?.cancel()
+        fontTask?.cancel()
+        readerRefreshTask?.cancel()
+        if let pending = pendingConfigToFlush {
+            WebDAVConfigStore.save(pending)
+        }
     }
 
     public init(
@@ -35,15 +47,14 @@ public final class SettingsViewModel: BaseMVIViewModel<SettingsState, SettingsIn
         let savedConfig = WebDAVConfigStore.loadForEditing()
         let initialCacheSize = manageBookCacheUseCase?.calculateTotalCacheSize() ?? 0
         let initialSyncStatus = realtimeSyncService?.status ?? WebDAVRealtimeSyncStatus()
-        let initialTodaySeconds = ReadRecordStore.shared.todayReadSeconds()
 
         super.init(initialState: SettingsState(
             webDAVConfig: savedConfig,
             realtimeSyncStatus: initialSyncStatus,
             cacheSizeBytes: initialCacheSize,
-            todayReadSeconds: initialTodaySeconds,
+            todayReadSeconds: 0,
             readerConfig: ReaderConfigStore.load(),
-            importedFonts: LocalFontManager.shared.listImportedFonts()))
+            importedFonts: LocalFontManager.shared.cachedImportedFonts()))
 
         bindRealtimeSubscriptions(rulesRefreshPublisher: rulesRefreshPublisher)
     }
@@ -77,7 +88,8 @@ public final class SettingsViewModel: BaseMVIViewModel<SettingsState, SettingsIn
             handleGeneralIntent(intent)
 
         case .refreshReaderConfig, .updateReaderConfig, .resetReaderConfig,
-             .importLocalFonts, .selectLocalFont, .deleteLocalFont, .notifyRulesChanged:
+             .importLocalFonts, .selectSystemDefaultFont, .selectFont,
+             .selectLocalFont, .deleteLocalFont, .notifyRulesChanged:
             handleReaderAndFontIntent(intent)
         }
     }
@@ -116,6 +128,7 @@ public final class SettingsViewModel: BaseMVIViewModel<SettingsState, SettingsIn
         if immediateSave {
             flushPendingConfigSave()
         } else {
+            pendingConfigToFlush = state.webDAVConfig
             scheduleConfigSave()
         }
     }
@@ -139,15 +152,10 @@ public final class SettingsViewModel: BaseMVIViewModel<SettingsState, SettingsIn
     private func handleGeneralIntent(_ intent: SettingsIntent) {
         switch intent {
         case .refreshCacheSize:
-            let size = manageBookCacheUseCase?.calculateTotalCacheSize() ?? 0
-            updateState { $0.cacheSizeBytes = size }
+            refreshCacheSizeAsync()
 
         case .clearAllCache:
-            try? manageBookCacheUseCase?.clearAllCache()
-            let size = manageBookCacheUseCase?.calculateTotalCacheSize() ?? 0
-            updateState { $0.cacheSizeBytes = size }
-            emitEffect(.showToast("已清理临时缓存正文"))
-            emitEffect(.hapticFeedback)
+            clearAllCacheAsync()
 
         case .clearNotice:
             updateState {
@@ -163,11 +171,7 @@ public final class SettingsViewModel: BaseMVIViewModel<SettingsState, SettingsIn
     private func handleReaderAndFontIntent(_ intent: SettingsIntent) {
         switch intent {
         case .refreshReaderConfig:
-            updateState {
-                $0.readerConfig = ReaderConfigStore.load()
-                $0.importedFonts = LocalFontManager.shared.listImportedFonts()
-                $0.todayReadSeconds = ReadRecordStore.shared.todayReadSeconds()
-            }
+            refreshReaderAndFontsAsync()
 
         case let .updateReaderConfig(config):
             updateState { $0.readerConfig = config }
@@ -187,15 +191,18 @@ public final class SettingsViewModel: BaseMVIViewModel<SettingsState, SettingsIn
         case let .importLocalFonts(urls):
             handleImportLocalFonts(urls: urls)
 
+        case .selectSystemDefaultFont:
+            applyFontSelection(postScriptName: nil, displayName: nil, resetFamily: true, toast: nil)
+
+        case let .selectFont(psName, displayName):
+            applyFontSelection(postScriptName: psName, displayName: displayName, resetFamily: false, toast: nil)
+
         case let .selectLocalFont(font):
-            var updated = state.readerConfig
-            updated.customFontName = font.postScriptName
-            updated.customFontDisplayName = font.displayName
-            updateState { $0.readerConfig = updated }
-            ReaderConfigStore.save(updated)
-            realtimeSyncService?.scheduleRulesPush()
-            emitEffect(.showToast("已切换阅读字体为「\(font.displayName)」"))
-            emitEffect(.hapticFeedback)
+            applyFontSelection(
+                postScriptName: font.postScriptName,
+                displayName: font.displayName,
+                resetFamily: false,
+                toast: "已切换阅读字体为「\(font.displayName)」")
 
         case let .deleteLocalFont(font):
             handleDeleteLocalFont(font)
@@ -207,236 +214,4 @@ public final class SettingsViewModel: BaseMVIViewModel<SettingsState, SettingsIn
             break
         }
     }
-
-    private func handleImportLocalFonts(urls: [URL]) {
-        guard !urls.isEmpty else { return }
-        Task { [weak self] in
-            let outcome = await Task.detached(priority: .userInitiated) {
-                var imported: [ImportedFont] = []
-                var lastError: Error?
-                for url in urls {
-                    do {
-                        let fonts = try LocalFontManager.shared.importFonts(from: url)
-                        imported.append(contentsOf: fonts)
-                    } catch {
-                        lastError = error
-                    }
-                }
-                let allFonts = LocalFontManager.shared.listImportedFonts()
-                return SettingsFontImportOutcome(
-                    imported: imported,
-                    allFonts: allFonts,
-                    errorMessage: lastError?.localizedDescription)
-            }.value
-
-            guard let self else { return }
-            self.updateState { $0.importedFonts = outcome.allFonts }
-            if let first = outcome.imported.first {
-                var updated = self.state.readerConfig
-                updated.customFontName = first.postScriptName
-                updated.customFontDisplayName = first.displayName
-                self.updateState { $0.readerConfig = updated }
-                ReaderConfigStore.save(updated)
-                self.realtimeSyncService?.scheduleRulesPush()
-                let msg = outcome.imported.count == 1
-                    ? "已导入并应用字体「\(first.displayName)」"
-                    : "成功导入 \(outcome.imported.count) 款字体样式并应用「\(first.displayName)」"
-                self.emitEffect(.showToast(msg))
-                self.emitEffect(.hapticFeedback)
-            } else if let errorMessage = outcome.errorMessage {
-                self.emitEffect(.showToast("字体导入失败: \(errorMessage)"))
-            }
-        }
-    }
-
-    private func handleDeleteLocalFont(_ font: ImportedFont) {
-        do {
-            let removedNames = try LocalFontManager.shared.deleteFont(font)
-            let updatedFonts = LocalFontManager.shared.listImportedFonts()
-            updateState { $0.importedFonts = updatedFonts }
-            if let currentName = state.readerConfig.customFontName, removedNames.contains(currentName) {
-                var updated = state.readerConfig
-                updated.customFontName = nil
-                updated.customFontDisplayName = nil
-                updateState { $0.readerConfig = updated }
-                ReaderConfigStore.save(updated)
-                realtimeSyncService?.scheduleRulesPush()
-            }
-            emitEffect(.showToast("已删除字体「\(font.displayName)」"))
-            emitEffect(.hapticFeedback)
-        } catch {
-            emitEffect(.showToast("删除字体失败: \(error.localizedDescription)"))
-        }
-    }
-}
-
-// MARK: - WebDAV 同步与配置持久化
-
-private extension SettingsViewModel {
-    func runConnectionTest() {
-        runWebDAVTask(
-            setBusy: { $0.isTestingConnection = $1 },
-            failurePrefix: "连接失败",
-            operation: { config in
-                _ = try await self.webDAVClient.testConnection(config: config)
-                self.updateState {
-                    $0.errorMessage = nil
-                    $0.successMessage = "WebDAV 服务器连接成功，认证通过！"
-                }
-                self.emitEffect(.showToast("WebDAV 认证通过，连接成功"))
-            })
-    }
-
-    func runBackup() {
-        let options = state.webDAVConfig.syncOptions
-        guard validateSyncOptions(options) else { return }
-
-        runWebDAVTask(
-            setBusy: { $0.isBackingUp = $1 },
-            failurePrefix: "备份失败",
-            operation: { [weak self] config in
-                guard let self else { return }
-                let summary = try await self.backupUseCase.execute(config: config, options: options)
-                let msg = Self.formatSyncSummary(summary, options: options, isRestore: false)
-                self.updateState {
-                    $0.lastBackupSummary = summary
-                    $0.errorMessage = nil
-                    $0.successMessage = "云端备份成功：\(msg)"
-                }
-                self.emitEffect(.showToast(msg))
-            })
-    }
-
-    func runRestore() {
-        let options = state.webDAVConfig.syncOptions
-        guard validateSyncOptions(options) else { return }
-
-        runWebDAVTask(
-            setBusy: { $0.isRestoring = $1 },
-            failurePrefix: "还原失败",
-            operation: { [weak self] config in
-                guard let self else { return }
-                let summary = try await self.restoreUseCase.execute(config: config, options: options)
-                let msg = Self.formatSyncSummary(summary, options: options, isRestore: true)
-                self.updateState {
-                    $0.lastBackupSummary = summary
-                    $0.errorMessage = nil
-                    $0.successMessage = "云端还原成功：\(msg)"
-                }
-                if options.syncRules {
-                    self.send(.refreshReaderConfig)
-                }
-                if options.syncProgress || options.syncBookFiles {
-                    self.onBookshelfUpdated?()
-                }
-                self.emitEffect(.showToast(msg))
-            })
-    }
-
-    private func validateSyncOptions(_ options: WebDAVSyncOptions) -> Bool {
-        guard options.hasAnySelection else {
-            let msg = "请至少选择一项需要同步的内容"
-            updateState {
-                $0.errorMessage = msg
-                $0.successMessage = nil
-            }
-            emitEffect(.showToast(msg))
-            return false
-        }
-        return true
-    }
-
-    private static func formatSyncSummary(
-        _ summary: WebDAVBackupSummary,
-        options: WebDAVSyncOptions,
-        isRestore: Bool) -> String {
-        var parts: [String] = []
-        if options.syncProgress {
-            parts.append("\(summary.bookCount) 本书进度")
-            if summary.bookmarkCount > 0 {
-                parts.append("\(summary.bookmarkCount) 条书签")
-            }
-        }
-        if options.syncRules {
-            parts.append("\(summary.ruleCount) 条规则与排版")
-        }
-        if options.syncBookFiles {
-            parts.append("\(summary.bookFileCount) 本本地书籍文件")
-        }
-        let sizeKB = max(summary.dataSizeBytes / 1024, 1)
-        var text = parts.joined(separator: "、") + " (\(sizeKB) KB)"
-        if isRestore, summary.skippedBookCount > 0 {
-            text += "；已跳过 \(summary.skippedBookCount) 本缺失文件的本地书籍"
-        }
-        return text
-    }
-
-    func runWebDAVTask(
-        setBusy: @escaping (inout SettingsState, Bool) -> Void,
-        failurePrefix: String,
-        operation: @escaping @MainActor (WebDAVConfig) async throws -> Void) {
-        flushPendingConfigSave()
-        guard state.webDAVConfig.isValid else {
-            let msg = "请输入有效的 WebDAV 服务器地址"
-            updateState {
-                $0.errorMessage = msg
-                $0.successMessage = nil
-            }
-            emitEffect(.showToast(msg))
-            return
-        }
-
-        updateState {
-            setBusy(&$0, true)
-            $0.errorMessage = nil
-            $0.successMessage = nil
-        }
-        let config = state.webDAVConfig
-
-        Task { [weak self] in
-            do {
-                try await operation(config)
-                guard let self else { return }
-                self.updateState { setBusy(&$0, false) }
-                self.emitEffect(.hapticFeedback)
-            } catch {
-                guard let self else { return }
-                self.updateState {
-                    setBusy(&$0, false)
-                    $0.successMessage = nil
-                    $0.errorMessage = error.localizedDescription
-                }
-                self.emitEffect(.showToast("\(failurePrefix): \(error.localizedDescription)"))
-            }
-        }
-    }
-
-    func scheduleConfigSave() {
-        saveConfigTask?.cancel()
-        saveConfigTask = Task { @MainActor [weak self] in
-            try? await Task.sleep(nanoseconds: 300_000_000)
-            guard let self, !Task.isCancelled else { return }
-            self.saveCurrentConfig()
-        }
-    }
-
-    func flushPendingConfigSave() {
-        saveConfigTask?.cancel()
-        saveConfigTask = nil
-        saveCurrentConfig()
-    }
-
-    func saveCurrentConfig() {
-        WebDAVConfigStore.save(state.webDAVConfig)
-    }
-
-    static func loadSavedWebDAVConfig() -> WebDAVConfig {
-        WebDAVConfigStore.loadForEditing()
-    }
-}
-
-private struct SettingsFontImportOutcome: Sendable {
-    let imported: [ImportedFont]
-    let allFonts: [ImportedFont]
-    let errorMessage: String?
 }

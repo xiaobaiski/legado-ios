@@ -33,19 +33,23 @@ extension ReaderView {
             },
             onDeleteBookmark: { viewModel.send(.deleteBookmark(id: $0.id)) })
             .preferredColorScheme(readerColorScheme)
+            .presentationBackground(.ultraThinMaterial)
     }
 
     @ViewBuilder var toastOverlayView: some View {
         if let toast = toastMessage {
             Text(toast)
                 .font(.footnote.weight(.medium))
-                .foregroundStyle(.white)
+                .foregroundStyle(.primary)
                 .padding(.horizontal, 16)
                 .padding(.vertical, 10)
                 .background(.ultraThinMaterial)
-                .background(Color.black.opacity(0.65))
-                .clipShape(Capsule())
-                .overlay(Capsule().stroke(Color.white.opacity(0.2), lineWidth: 0.5))
+                .clipShape(Capsule(style: .continuous))
+                .overlay(
+                    Capsule(style: .continuous)
+                        .stroke(
+                            readerColorScheme == .dark ? Color.white.opacity(0.15) : Color.white.opacity(0.35),
+                            lineWidth: 0.5))
                 .shadow(color: .black.opacity(0.15), radius: 8, y: 4)
                 .padding(.bottom, 32)
                 .transition(.move(edge: .bottom).combined(with: .opacity))
@@ -179,6 +183,9 @@ extension ReaderView {
                     viewModel.send(.updateConfig(updated))
                 }
                 viewModel.notifyRulesChanged()
+            },
+            onSaveQuickPurifyRule: { target, replacement in
+                viewModel.send(.saveQuickPurifyRule(target: target, replacement: replacement))
             })
             .preferredColorScheme(readerColorScheme)
     }
@@ -195,5 +202,6 @@ extension ReaderView {
                     matchOffset: matchOffset))
             })
             .preferredColorScheme(readerColorScheme)
+            .presentationBackground(.ultraThinMaterial)
     }
 }

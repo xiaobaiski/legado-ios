@@ -1,5 +1,4 @@
 import SwiftUI
-import UIKit
 
 /// 章节目录与书签抽屉组件（采用原生 UITableView 固定行高 O(1) 精准定位，打开瞬间居中聚焦当前阅读章节）
 public struct BookTocSheet: View {
@@ -17,6 +16,8 @@ public struct BookTocSheet: View {
     let isReverse: Bool
     let searchText: String
     let bookmarks: [Bookmark]
+    let precomputedChapters: [Chapter]?
+    let tocRevision: Int?
     let onToggleReverse: () -> Void
     let onSearchChange: (String) -> Void
     let onSelectChapter: (Chapter) -> Void
@@ -25,6 +26,9 @@ public struct BookTocSheet: View {
 
     @State private var selectedTab: Tab = .toc
     @State private var scrollCommand: TocScrollCommand?
+    @State private var fallbackChapters: [Chapter]
+    @State private var fallbackRevision: Int = 0
+    @State private var appliedFilterKey: String
     @Environment(\.dismiss) private var dismiss
 
     public init(
@@ -33,6 +37,8 @@ public struct BookTocSheet: View {
         isReverse: Bool,
         searchText: String,
         bookmarks: [Bookmark] = [],
+        precomputedChapters: [Chapter]? = nil,
+        tocRevision: Int? = nil,
         onToggleReverse: @escaping () -> Void,
         onSearchChange: @escaping (String) -> Void,
         onSelectChapter: @escaping (Chapter) -> Void,
@@ -43,22 +49,39 @@ public struct BookTocSheet: View {
         self.isReverse = isReverse
         self.searchText = searchText
         self.bookmarks = bookmarks
+        self.precomputedChapters = precomputedChapters
+        self.tocRevision = tocRevision
         self.onToggleReverse = onToggleReverse
         self.onSearchChange = onSearchChange
         self.onSelectChapter = onSelectChapter
         self.onSelectBookmark = onSelectBookmark
         self.onDeleteBookmark = onDeleteBookmark
+        let initialKey = Self.makeFilterKey(chapters: chapters, isReverse: isReverse, searchText: searchText)
+        _appliedFilterKey = State(initialValue: initialKey)
+        if precomputedChapters == nil {
+            _fallbackChapters = State(initialValue: BookDetailState.filterChapters(
+                chapters,
+                isReverse: isReverse,
+                searchText: searchText))
+        } else {
+            _fallbackChapters = State(initialValue: [])
+        }
     }
 
-    private var displayedChapters: [Chapter] {
-        if !isReverse && searchText.isEmpty {
-            return chapters
-        }
-        var list = isReverse ? Array(chapters.reversed()) : chapters
-        if !searchText.isEmpty {
-            list = list.filter { $0.title.localizedCaseInsensitiveContains(searchText) }
-        }
-        return list
+    private var activeDisplayedChapters: [Chapter] {
+        precomputedChapters ?? fallbackChapters
+    }
+
+    private var activeTocRevision: Int {
+        tocRevision ?? fallbackRevision
+    }
+
+    private var fallbackFilterKey: String {
+        Self.makeFilterKey(chapters: chapters, isReverse: isReverse, searchText: searchText)
+    }
+
+    private static func makeFilterKey(chapters: [Chapter], isReverse: Bool, searchText: String) -> String {
+        "\(chapters.count)|\(chapters.first?.url ?? "")|\(chapters.last?.url ?? "")|\(isReverse)|\(searchText)"
     }
 
     private var displayedBookmarks: [Bookmark] {
@@ -78,10 +101,15 @@ public struct BookTocSheet: View {
                     .padding(.top, 10)
                     .padding(.bottom, 6)
 
-                if selectedTab == .toc {
+                ZStack {
                     tocSection
-                } else {
-                    bookmarkSection
+                        .opacity(selectedTab == .toc ? 1 : 0)
+                        .allowsHitTesting(selectedTab == .toc)
+                        .accessibilityHidden(selectedTab != .toc)
+
+                    if selectedTab == .bookmark {
+                        bookmarkSection
+                    }
                 }
             }
             .navigationTitle(selectedTab == .toc ? "目录" : "书签")
@@ -102,6 +130,25 @@ public struct BookTocSheet: View {
             }
         }
         .presentationDetents([.fraction(0.55), .medium, .large])
+        .presentationBackground(.ultraThinMaterial)
+        .task(id: fallbackFilterKey) {
+            let currentKey = fallbackFilterKey
+            guard precomputedChapters == nil, currentKey != appliedFilterKey else { return }
+            let source = chapters
+            let reversed = isReverse
+            let query = searchText
+            if !query.isEmpty {
+                try? await Task.sleep(nanoseconds: 150_000_000)
+                guard !Task.isCancelled else { return }
+            }
+            let filtered = await Task.detached(priority: .userInitiated) {
+                BookDetailState.filterChapters(source, isReverse: reversed, searchText: query)
+            }.value
+            guard !Task.isCancelled else { return }
+            appliedFilterKey = currentKey
+            fallbackChapters = filtered
+            fallbackRevision &+= 1
+        }
     }
 
     private var tabSegmentedControl: some View {
@@ -114,23 +161,29 @@ public struct BookTocSheet: View {
     }
 
     private var tocSection: some View {
-        VStack(spacing: 0) {
+        let items = activeDisplayedChapters
+        return VStack(spacing: 0) {
             tocToolbar
             Divider()
 
-            if displayedChapters.isEmpty {
+            if items.isEmpty {
                 ContentUnavailableView.search(text: searchText)
             } else {
                 TocChapterTableView(
-                    chapters: displayedChapters,
+                    chapters: items,
+                    tocRevision: activeTocRevision,
                     currentChapterIndex: durChapterIndex,
                     scrollCommand: scrollCommand,
                     onSelectChapter: onSelectChapter)
             }
         }
     }
+}
 
-    private var tocToolbar: some View {
+// MARK: - 目录工具栏与书签列表
+
+private extension BookTocSheet {
+    var tocToolbar: some View {
         HStack(spacing: 8) {
             Text("共 \(chapters.count) 章")
                 .font(.footnote)
@@ -158,7 +211,7 @@ public struct BookTocSheet: View {
         .padding(.vertical, 8)
     }
 
-    private func toolbarPill(title: String, icon: String, action: @escaping () -> Void) -> some View {
+    func toolbarPill(title: String, icon: String, action: @escaping () -> Void) -> some View {
         Button(action: action) {
             HStack(spacing: 3) {
                 Image(systemName: icon)
@@ -175,8 +228,7 @@ public struct BookTocSheet: View {
         .tint(.primary)
     }
 
-    @ViewBuilder
-    private var bookmarkSection: some View {
+    @ViewBuilder var bookmarkSection: some View {
         if bookmarks.isEmpty {
             ContentUnavailableView(
                 "暂无书签",
@@ -199,10 +251,11 @@ public struct BookTocSheet: View {
                 }
             }
             .listStyle(.plain)
+            .scrollContentBackground(.hidden)
         }
     }
 
-    private func bookmarkRow(_ bookmark: Bookmark) -> some View {
+    func bookmarkRow(_ bookmark: Bookmark) -> some View {
         Button {
             onSelectBookmark(bookmark)
         } label: {
@@ -239,255 +292,6 @@ public struct BookTocSheet: View {
                 }
             }
             .padding(.vertical, 4)
-        }
-    }
-}
-
-private struct TocScrollCommand: Equatable {
-    enum Target: Equatable {
-        case currentChapter
-        case top
-        case bottom
-    }
-
-    let id = UUID()
-    let target: Target
-    let animated: Bool
-}
-
-/// 原生 UIKit 目录列表（固定 48pt 行高 + viewDidLayoutSubviews 自动精准居中定位当前章节，彻底规避 SwiftUI List 跳回顶部问题）
-private struct TocChapterTableView: UIViewControllerRepresentable {
-    let chapters: [Chapter]
-    let currentChapterIndex: Int
-    let scrollCommand: TocScrollCommand?
-    let onSelectChapter: (Chapter) -> Void
-
-    func makeUIViewController(context _: Context) -> TocTableViewController {
-        TocTableViewController(
-            chapters: chapters,
-            currentChapterIndex: currentChapterIndex,
-            onSelectChapter: onSelectChapter)
-    }
-
-    func updateUIViewController(_ uiViewController: TocTableViewController, context _: Context) {
-        uiViewController.applyUpdate(
-            chapters: chapters,
-            currentChapterIndex: currentChapterIndex,
-            scrollCommand: scrollCommand,
-            onSelectChapter: onSelectChapter)
-    }
-}
-
-private final class TocTableViewController: UITableViewController {
-    private static let cellReuseId = "TocChapterCell"
-
-    private var chapters: [Chapter]
-    private var currentChapterIndex: Int
-    private var onSelectChapter: (Chapter) -> Void
-    private var lastCommandId: UUID?
-    private var didInitialScroll = false
-    private var hasUserScrolled = false
-    private var lastChapterSignature = ""
-
-    init(
-        chapters: [Chapter],
-        currentChapterIndex: Int,
-        onSelectChapter: @escaping (Chapter) -> Void) {
-        self.chapters = chapters
-        self.currentChapterIndex = currentChapterIndex
-        self.onSelectChapter = onSelectChapter
-        super.init(style: .plain)
-    }
-
-    @available(*, unavailable)
-    required init?(coder _: NSCoder) {
-        fatalError("init(coder:) has not been implemented")
-    }
-
-    override func viewDidLoad() {
-        super.viewDidLoad()
-        view.backgroundColor = .clear
-        tableView.backgroundColor = .clear
-        tableView.rowHeight = 48
-        tableView.estimatedRowHeight = 48
-        tableView.separatorInset = UIEdgeInsets(top: 0, left: 16, bottom: 0, right: 16)
-        tableView.register(TocChapterCell.self, forCellReuseIdentifier: Self.cellReuseId)
-        lastChapterSignature = makeSignature(chapters: chapters, currentIndex: currentChapterIndex)
-    }
-
-    override func viewDidLayoutSubviews() {
-        super.viewDidLayoutSubviews()
-        guard !didInitialScroll, tableView.bounds.height > 40, !chapters.isEmpty else { return }
-        didInitialScroll = true
-        scrollToTarget(.currentChapter, animated: false)
-        // Sheet 弹出与 searchable 栏就位后二次居中校正，若用户未介入滑动则确保停在当前阅读章节
-        DispatchQueue.main.async { [weak self] in
-            guard let self, !self.hasUserScrolled else { return }
-            self.scrollToTarget(.currentChapter, animated: false)
-        }
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.12) { [weak self] in
-            guard let self, !self.hasUserScrolled else { return }
-            self.scrollToTarget(.currentChapter, animated: false)
-        }
-    }
-
-    override func scrollViewWillBeginDragging(_: UIScrollView) {
-        hasUserScrolled = true
-    }
-
-    func applyUpdate(
-        chapters: [Chapter],
-        currentChapterIndex: Int,
-        scrollCommand: TocScrollCommand?,
-        onSelectChapter: @escaping (Chapter) -> Void) {
-        self.onSelectChapter = onSelectChapter
-        let signature = makeSignature(chapters: chapters, currentIndex: currentChapterIndex)
-        let dataChanged = signature != lastChapterSignature
-        self.chapters = chapters
-        self.currentChapterIndex = currentChapterIndex
-
-        if dataChanged {
-            lastChapterSignature = signature
-            tableView.reloadData()
-            if !didInitialScroll && tableView.bounds.height > 40 {
-                didInitialScroll = true
-                scrollToTarget(.currentChapter, animated: false)
-            }
-        }
-
-        if let command = scrollCommand, command.id != lastCommandId {
-            lastCommandId = command.id
-            hasUserScrolled = true
-            scrollToTarget(command.target, animated: command.animated)
-        }
-    }
-
-    private func makeSignature(chapters: [Chapter], currentIndex: Int) -> String {
-        var hasher = Hasher()
-        hasher.combine(chapters.count)
-        hasher.combine(currentIndex)
-        for chapter in chapters {
-            hasher.combine(chapter.index)
-            hasher.combine(chapter.title)
-        }
-        return "\(hasher.finalize())"
-    }
-
-    private func scrollToTarget(_ target: TocScrollCommand.Target, animated: Bool) {
-        let total = tableView.numberOfRows(inSection: 0)
-        guard total > 0 else { return }
-
-        let targetRow: Int
-        let position: UITableView.ScrollPosition
-        switch target {
-        case .currentChapter:
-            guard let matchedRow = chapters.firstIndex(where: { $0.index == currentChapterIndex }) else {
-                return
-            }
-            targetRow = matchedRow
-            position = .middle
-
-        case .top:
-            targetRow = 0
-            position = .top
-
-        case .bottom:
-            targetRow = total - 1
-            position = .bottom
-        }
-
-        guard targetRow >= 0, targetRow < total else { return }
-        tableView.scrollToRow(at: IndexPath(row: targetRow, section: 0), at: position, animated: animated)
-    }
-
-    override func tableView(_: UITableView, numberOfRowsInSection _: Int) -> Int {
-        chapters.count
-    }
-
-    override func tableView(_ tableView: UITableView, cellForRowAt indexPath: IndexPath) -> UITableViewCell {
-        guard let cell = tableView.dequeueReusableCell(
-            withIdentifier: Self.cellReuseId,
-            for: indexPath) as? TocChapterCell else {
-            return UITableViewCell()
-        }
-        let chapter = chapters[indexPath.row]
-        let isCurrent = chapter.index == currentChapterIndex
-        cell.configure(chapter: chapter, isCurrent: isCurrent)
-        return cell
-    }
-
-    override func tableView(_ tableView: UITableView, didSelectRowAt indexPath: IndexPath) {
-        tableView.deselectRow(at: indexPath, animated: true)
-        guard indexPath.row < chapters.count else { return }
-        onSelectChapter(chapters[indexPath.row])
-    }
-}
-
-private final class TocChapterCell: UITableViewCell {
-    private let indexLabel = UILabel()
-    private let titleLabel = UILabel()
-    private let badgeLabel = UILabel()
-
-    override init(style: UITableViewCell.CellStyle, reuseIdentifier: String?) {
-        super.init(style: style, reuseIdentifier: reuseIdentifier)
-        setupViews()
-    }
-
-    @available(*, unavailable)
-    required init?(coder _: NSCoder) {
-        fatalError("init(coder:) has not been implemented")
-    }
-
-    private func setupViews() {
-        indexLabel.font = .monospacedDigitSystemFont(ofSize: 12, weight: .regular)
-        indexLabel.setContentHuggingPriority(.required, for: .horizontal)
-        indexLabel.setContentCompressionResistancePriority(.required, for: .horizontal)
-
-        titleLabel.lineBreakMode = .byTruncatingTail
-        titleLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
-
-        badgeLabel.text = "当前"
-        badgeLabel.font = .systemFont(ofSize: 11, weight: .bold)
-        badgeLabel.textAlignment = .center
-        badgeLabel.layer.cornerRadius = 9
-        badgeLabel.layer.masksToBounds = true
-        badgeLabel.setContentHuggingPriority(.required, for: .horizontal)
-        badgeLabel.setContentCompressionResistancePriority(.required, for: .horizontal)
-
-        let stack = UIStackView(arrangedSubviews: [indexLabel, titleLabel, badgeLabel])
-        stack.axis = .horizontal
-        stack.alignment = .center
-        stack.spacing = 10
-        stack.translatesAutoresizingMaskIntoConstraints = false
-        contentView.addSubview(stack)
-
-        NSLayoutConstraint.activate([
-            indexLabel.widthAnchor.constraint(greaterThanOrEqualToConstant: 38),
-            badgeLabel.widthAnchor.constraint(equalToConstant: 40),
-            badgeLabel.heightAnchor.constraint(equalToConstant: 20),
-            stack.leadingAnchor.constraint(equalTo: contentView.leadingAnchor, constant: 16),
-            stack.trailingAnchor.constraint(equalTo: contentView.trailingAnchor, constant: -16),
-            stack.centerYAnchor.constraint(equalTo: contentView.centerYAnchor),
-        ])
-    }
-
-    func configure(chapter: Chapter, isCurrent: Bool) {
-        indexLabel.text = "\(chapter.index + 1)."
-        titleLabel.text = chapter.title
-        if isCurrent {
-            indexLabel.textColor = tintColor
-            titleLabel.font = .systemFont(ofSize: 16, weight: .semibold)
-            titleLabel.textColor = tintColor
-            badgeLabel.isHidden = false
-            badgeLabel.textColor = tintColor
-            badgeLabel.backgroundColor = tintColor.withAlphaComponent(0.16)
-            backgroundColor = tintColor.withAlphaComponent(0.10)
-        } else {
-            indexLabel.textColor = .secondaryLabel
-            titleLabel.font = .systemFont(ofSize: 16, weight: .regular)
-            titleLabel.textColor = .label
-            badgeLabel.isHidden = true
-            backgroundColor = .clear
         }
     }
 }

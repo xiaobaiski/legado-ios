@@ -18,6 +18,7 @@ public final class RemoveBookFromShelfUseCase: Sendable {
     public func execute(bookUrl: String) async throws {
         try await bookRepository.removeBook(by: bookUrl)
         try? bookCacheRepository?.clearBookCache(bookUrl: bookUrl)
+        BookCacheVersionRegistry.shared.bumpBook(bookUrl: bookUrl)
         try? await bookmarkRepository?.deleteBookmarks(forBookUrl: bookUrl)
         removeLocalCoverIfExists(for: bookUrl)
     }
@@ -29,8 +30,11 @@ public final class RemoveBookFromShelfUseCase: Sendable {
         guard let items = try? fileManager.contentsOfDirectory(at: coversDir, includingPropertiesForKeys: nil) else {
             return
         }
-        let prefix = BookCacheRepositoryImpl.deterministicKey(for: bookUrl) + "."
-        for item in items where item.lastPathComponent.hasPrefix(prefix) {
+        let prefixes = [
+            BookCacheRepositoryImpl.deterministicKey(for: bookUrl) + ".",
+            BookCacheRepositoryImpl.legacyHexKey(for: bookUrl) + ".",
+        ]
+        for item in items where prefixes.contains(where: { item.lastPathComponent.hasPrefix($0) }) {
             try? fileManager.removeItem(at: item)
         }
     }

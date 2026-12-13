@@ -128,25 +128,22 @@ public enum TxtTocParser {
     private static func splitByRegex(text: String, regex: NSRegularExpression) -> [ParsedTxtChapter] {
         let nsText = text as NSString
         let fullRange = NSRange(location: 0, length: nsText.length)
-        let matches = regex.matches(in: text, options: [], range: fullRange)
-        guard !matches.isEmpty else { return [] }
 
         var chapters: [ParsedTxtChapter] = []
-        chapters.reserveCapacity(matches.count)
-
         var currentTitle: String?
         var contentStart = 0
         var lastLineLocation = -1
         var chapterIndex = 0
 
-        for match in matches {
+        regex.enumerateMatches(in: text, options: [], range: fullRange) { match, _, _ in
+            guard let match else { return }
             let safeLoc = min(match.range.location, max(nsText.length - 1, 0))
             let safeLen = min(match.range.length, max(nsText.length - safeLoc, 0))
             let lineRange = nsText.lineRange(for: NSRange(location: safeLoc, length: safeLen))
-            guard lineRange.location != lastLineLocation else { continue }
+            guard lineRange.location != lastLineLocation else { return }
 
             let title = nsText.substring(with: lineRange).trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !title.isEmpty else { continue }
+            guard !title.isEmpty else { return }
             lastLineLocation = lineRange.location
 
             let bodyLen = max(lineRange.location - contentStart, 0)
@@ -201,6 +198,12 @@ public enum TxtTocParser {
             return raw.enumerated().map { idx, item in
                 ParsedTxtChapter(title: item.title, content: item.content, index: idx)
             }
+        }
+        if let trailingTitle = pendingPrefix {
+            merged.append(ParsedTxtChapter(
+                title: trailingTitle,
+                content: "",
+                index: merged.count))
         }
         return merged
     }

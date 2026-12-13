@@ -17,6 +17,8 @@ public enum SettingsIntent: ViewIntent {
     case updateReaderConfig(ReaderConfig)
     case resetReaderConfig
     case importLocalFonts([URL])
+    case selectSystemDefaultFont
+    case selectFont(postScriptName: String, displayName: String)
     case selectLocalFont(ImportedFont)
     case deleteLocalFont(ImportedFont)
     case notifyRulesChanged

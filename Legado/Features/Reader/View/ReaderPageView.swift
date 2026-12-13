@@ -169,20 +169,15 @@ public struct ReaderPageView: View, Equatable {
                 .foregroundStyle(color)
 
         case .chapterTitle:
-            let displayChapterTitle = config.chineseConversion == .none
-                ? page.chapterTitle
-                : config.chineseConversion.convert(page.chapterTitle)
-            Text(displayChapterTitle)
+            Text(page.chapterTitle)
                 .font(.system(size: fontSize))
                 .foregroundStyle(color)
 
         case .time:
-            Text(Date(), format: .dateTime.hour().minute())
-                .font(.system(size: fontSize).monospacedDigit())
-                .foregroundStyle(color)
+            LiveClockTipView(fontSize: fontSize, color: color)
 
         case .battery:
-            batteryView(fontSize: fontSize, color: color)
+            LiveBatteryTipView(fontSize: fontSize, color: color)
 
         case .pageAndTotal:
             Text("\(page.pageIndex + 1)/\(max(totalPages, 1))")
@@ -223,19 +218,6 @@ public struct ReaderPageView: View, Equatable {
     }
 
     @ViewBuilder
-    private func batteryView(fontSize: CGFloat, color: Color) -> some View {
-        let level = BatteryMonitor.currentLevel
-        if level >= 0 {
-            HStack(spacing: 3) {
-                Image(systemName: batterySymbol(for: level))
-                Text("\(Int(round(level * 100)))%")
-            }
-            .font(.system(size: fontSize).monospacedDigit())
-            .foregroundStyle(color)
-        }
-    }
-
-    @ViewBuilder
     private var spineShadowOverlay: some View {
         let shadowAlpha = config.isEffectiveDark ? 0.22 : 0.06
         HStack(spacing: 0) {
@@ -257,8 +239,42 @@ public struct ReaderPageView: View, Equatable {
         }
         .allowsHitTesting(false)
     }
+}
 
-    private func batterySymbol(for level: Float) -> String {
+private struct LiveClockTipView: View {
+    let fontSize: CGFloat
+    let color: Color
+
+    var body: some View {
+        TimelineView(.everyMinute) { context in
+            Text(context.date, format: .dateTime.hour().minute())
+                .font(.system(size: fontSize).monospacedDigit())
+                .foregroundStyle(color)
+        }
+    }
+}
+
+private struct LiveBatteryTipView: View {
+    let fontSize: CGFloat
+    let color: Color
+    @ObservedObject private var monitor = BatteryMonitor.shared
+
+    var body: some View {
+        Group {
+            if monitor.level >= 0 {
+                HStack(spacing: 3) {
+                    Image(systemName: Self.batterySymbol(for: monitor.level))
+                    Text("\(Int(round(monitor.level * 100)))%")
+                }
+                .font(.system(size: fontSize).monospacedDigit())
+                .foregroundStyle(color)
+            }
+        }
+        .onAppear { monitor.acquire() }
+        .onDisappear { monitor.release() }
+    }
+
+    private static func batterySymbol(for level: Float) -> String {
         switch level {
         case ..<0.15: return "battery.0percent"
         case ..<0.40: return "battery.25percent"
@@ -270,186 +286,53 @@ public struct ReaderPageView: View, Equatable {
 }
 
 @MainActor
-private enum BatteryMonitor {
-    private static var isEnabled = false
+enum ReaderBatteryMonitoringController {
+    static func stopMonitoring() {
+        BatteryMonitor.shared.forceStop()
+    }
+}
 
-    static var currentLevel: Float {
-        if !isEnabled {
+@MainActor
+private final class BatteryMonitor: ObservableObject {
+    static let shared = BatteryMonitor()
+    @Published private(set) var level: Float = -1
+    nonisolated(unsafe) private var observer: NSObjectProtocol?
+    private var activeSubscribers = 0
+
+    func acquire() {
+        activeSubscribers += 1
+        if !UIDevice.current.isBatteryMonitoringEnabled {
             UIDevice.current.isBatteryMonitoringEnabled = true
-            isEnabled = true
         }
-        return UIDevice.current.batteryLevel
-    }
-}
-
-/// CoreText 同步排版绘制画布（仅在内容、标题长度或排版参数实际变化时重建 CTFramesetter）
-private struct CoreTextPageCanvas: UIViewRepresentable {
-    let content: String
-    let titlePrefixLength: Int
-    let config: ReaderConfig
-
-    func makeUIView(context _: Context) -> CoreTextDrawView {
-        let view = CoreTextDrawView()
-        view.backgroundColor = UIColor(config.effectiveBackgroundColor)
-        view.isOpaque = true
-        view.contentMode = .redraw
-        return view
-    }
-
-    func updateUIView(_ uiView: CoreTextDrawView, context _: Context) {
-        uiView.updateIfNeeded(
-            content: content,
-            titlePrefixLength: titlePrefixLength,
-            config: config)
-    }
-}
-
-private final class CoreTextDrawView: UIView {
-    private struct RenderKey: Equatable {
-        let content: String
-        let titlePrefixLength: Int
-        let fontFamily: ReaderFontFamily
-        let customFontName: String?
-        let fontSize: CGFloat
-        let fontWeight: ReaderFontWeight
-        let isBoldFont: Bool
-        let lineSpacing: CGFloat
-        let paragraphSpacing: CGFloat
-        let letterSpacing: CGFloat
-        let isTextJustified: Bool
-        let theme: ReaderTheme
-        let customBackgroundHex: String
-        let customTextHex: String
-        let titleStyle: ChapterTitleStyleConfig
-    }
-
-    private var lastKey: RenderKey?
-    private var cachedFramesetter: CTFramesetter?
-    private var cachedFrame: CTFrame?
-    private var cachedFrameSize: CGSize = .zero
-
-    func updateIfNeeded(
-        content: String,
-        titlePrefixLength: Int,
-        config: ReaderConfig) {
-        let key = RenderKey(
-            content: content,
-            titlePrefixLength: titlePrefixLength,
-            fontFamily: config.fontFamily,
-            customFontName: config.customFontName,
-            fontSize: config.fontSize,
-            fontWeight: config.fontWeight,
-            isBoldFont: config.isBoldFont,
-            lineSpacing: config.lineSpacing,
-            paragraphSpacing: config.paragraphSpacing,
-            letterSpacing: config.letterSpacing,
-            isTextJustified: config.isTextJustified,
-            theme: config.theme,
-            customBackgroundHex: config.customBackgroundHex,
-            customTextHex: config.customTextHex,
-            titleStyle: config.titleStyle)
-        guard key != lastKey else { return }
-        lastKey = key
-        backgroundColor = UIColor(config.effectiveBackgroundColor)
-        cachedFramesetter = TextLayoutEngine.shared.cachedFramesetter(
-            content: content,
-            titlePrefixLength: titlePrefixLength,
-            config: config)
-        cachedFrame = nil
-        cachedFrameSize = .zero
-        setNeedsDisplay()
-    }
-
-    override func draw(_ rect: CGRect) {
-        guard let context = UIGraphicsGetCurrentContext() else { return }
-        if let bgColor = backgroundColor {
-            context.setFillColor(bgColor.cgColor)
-            context.fill(rect)
-        }
-        guard let framesetter = cachedFramesetter else { return }
-
-        if cachedFrame == nil || cachedFrameSize != bounds.size {
-            // 底部向下预留 24pt 余量，避免高分屏亚像素舍入导致 CTFrame 吞掉最后一行正文
-            let drawRect = CGRect(x: 0, y: -24, width: bounds.width, height: bounds.height + 24)
-            let path = CGPath(rect: drawRect, transform: nil)
-            cachedFrame = CTFramesetterCreateFrame(framesetter, CFRange(location: 0, length: 0), path, nil)
-            cachedFrameSize = bounds.size
-        }
-        guard let frame = cachedFrame else { return }
-
-        context.saveGState()
-        context.textMatrix = .identity
-        context.translateBy(x: 0, y: bounds.height)
-        context.scaleBy(x: 1.0, y: -1.0)
-        CTFrameDraw(frame, context)
-        context.restoreGState()
-    }
-}
-
-/// iPad 大屏双页并排阅读视图（左右双栏 + 拟真纸书中央书脊柔光折痕，宽度与 TextLayoutEngine 精确一致）
-public struct ReaderDualPageSpreadView: View {
-    let leftPage: ReaderPage
-    let rightPage: ReaderPage?
-    let bookTitle: String
-    let totalPages: Int
-    let totalChapters: Int
-    let config: ReaderConfig
-
-    public init(
-        leftPage: ReaderPage,
-        rightPage: ReaderPage?,
-        bookTitle: String = "",
-        totalPages: Int,
-        totalChapters: Int,
-        config: ReaderConfig) {
-        self.leftPage = leftPage
-        self.rightPage = rightPage
-        self.bookTitle = bookTitle
-        self.totalPages = totalPages
-        self.totalChapters = totalChapters
-        self.config = config
-    }
-
-    public var body: some View {
-        HStack(spacing: 0) {
-            ReaderPageView(
-                page: leftPage,
-                bookTitle: bookTitle,
-                totalPages: totalPages,
-                totalChapters: totalChapters,
-                config: config,
-                spineEdge: .trailing)
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
-
-            if let rightPage {
-                ReaderPageView(
-                    page: rightPage,
-                    bookTitle: bookTitle,
-                    totalPages: totalPages,
-                    totalChapters: totalChapters,
-                    config: config,
-                    spineEdge: .leading)
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
-            } else {
-                config.effectiveBackgroundColor
-                    .overlay(alignment: .leading) {
-                        LinearGradient(
-                            colors: [Color.black.opacity(config.isEffectiveDark ? 0.22 : 0.06), .clear],
-                            startPoint: .leading,
-                            endPoint: .trailing)
-                            .frame(width: 18)
-                    }
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
-                    .ignoresSafeArea()
+        level = UIDevice.current.batteryLevel
+        if observer == nil {
+            observer = NotificationCenter.default.addObserver(
+                forName: UIDevice.batteryLevelDidChangeNotification,
+                object: nil,
+                queue: .main) { [weak self] _ in
+                Task { @MainActor [weak self] in
+                    self?.level = UIDevice.current.batteryLevel
+                }
             }
         }
-        .overlay {
-            Rectangle()
-                .fill(config.effectiveTextColor.opacity(0.08))
-                .frame(width: 0.5)
-                .padding(.vertical, 28)
+    }
+
+    func release() {
+        guard activeSubscribers > 0 else { return }
+        activeSubscribers -= 1
+        if activeSubscribers == 0 {
+            forceStop()
         }
-        .background(config.effectiveBackgroundColor)
-        .ignoresSafeArea()
+    }
+
+    func forceStop() {
+        activeSubscribers = 0
+        if let observer {
+            NotificationCenter.default.removeObserver(observer)
+            self.observer = nil
+        }
+        if UIDevice.current.isBatteryMonitoringEnabled {
+            UIDevice.current.isBatteryMonitoringEnabled = false
+        }
     }
 }

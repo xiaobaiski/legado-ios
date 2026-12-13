@@ -37,6 +37,7 @@ extension ReaderViewModel {
         bounds: CGRect,
         config: ReaderConfig) -> AdjacentChapterPreviews {
         var prevTailPage: ReaderPage?
+        var prevTailLeftPage: ReaderPage?
         var prevPageCount = 0
         if chapterIndex - 1 >= 0, state.chapters.indices.contains(chapterIndex - 1) {
             let prevChapter = state.chapters[chapterIndex - 1]
@@ -48,10 +49,14 @@ extension ReaderViewModel {
             if let cachedPrev = paginatedChapterCache[prevKey] {
                 prevTailPage = cachedPrev.pages.last
                 prevPageCount = cachedPrev.pages.count
+                if prevPageCount >= 2 && prevPageCount % 2 == 0 {
+                    prevTailLeftPage = cachedPrev.pages[prevPageCount - 2]
+                }
             }
         }
 
         var nextHeadPage: ReaderPage?
+        var nextSecondPage: ReaderPage?
         var nextPageCount = 0
         if chapterIndex + 1 < state.chapters.count {
             let nextChapter = state.chapters[chapterIndex + 1]
@@ -63,13 +68,18 @@ extension ReaderViewModel {
             if let cachedNext = paginatedChapterCache[nextKey] {
                 nextHeadPage = cachedNext.pages.first
                 nextPageCount = cachedNext.pages.count
+                if nextPageCount >= 2 {
+                    nextSecondPage = cachedNext.pages[1]
+                }
             }
         }
 
         return AdjacentChapterPreviews(
             prevTailPage: prevTailPage,
+            prevTailLeftPage: prevTailLeftPage,
             prevPageCount: prevPageCount,
             nextHeadPage: nextHeadPage,
+            nextSecondPage: nextSecondPage,
             nextPageCount: nextPageCount)
     }
 
@@ -152,8 +162,10 @@ extension ReaderViewModel {
         let previews = adjacentPreviews(around: chapterIndex, bounds: bounds, config: config)
         updateState { state in
             state.prevChapterTailPage = previews.prevTailPage
+            state.prevChapterTailLeftPage = previews.prevTailLeftPage
             state.prevChapterPageCount = previews.prevPageCount
             state.nextChapterHeadPage = previews.nextHeadPage
+            state.nextChapterSecondPage = previews.nextSecondPage
             state.nextChapterPageCount = previews.nextPageCount
         }
     }
@@ -184,8 +196,20 @@ extension ReaderViewModel {
                 LocalFontManager.shared.listImportedFonts()
             }.value
             guard let self, !Task.isCancelled else { return }
-            if self.state.importedFonts != fonts {
+            let fontsChanged = self.state.importedFonts != fonts
+            if fontsChanged {
                 self.updateState { $0.importedFonts = fonts }
+            }
+            if let customName = self.state.config.customFontName, !customName.isEmpty,
+               (self.pendingCustomFontNameToCheck == customName
+                   || (fontsChanged && fonts.contains { $0.postScriptName == customName })),
+               UIFont(name: customName, size: 16) != nil {
+                self.pendingCustomFontNameToCheck = nil
+                self.paginatedChapterCache.removeAll()
+                self.textLayoutEngine.clearRenderCache()
+                if !self.state.pages.isEmpty || self.loadChapterTask != nil {
+                    self.repaginateCurrentChapter()
+                }
             }
         }
     }
@@ -241,8 +265,10 @@ struct LoadedPagesBatch {
 
 struct AdjacentChapterPreviews {
     let prevTailPage: ReaderPage?
+    let prevTailLeftPage: ReaderPage?
     let prevPageCount: Int
     let nextHeadPage: ReaderPage?
+    let nextSecondPage: ReaderPage?
     let nextPageCount: Int
 }
 

@@ -40,11 +40,16 @@ extension AppEnvironment {
             Chapter(url: "\(sampleBookUrl)/2", title: "第三章 恶作剧与神秘客", bookUrl: sampleBookUrl, index: 2),
         ]
         try? await bookRepository.saveChapters(chapters, for: sampleBookUrl)
-        seedSampleChaptersContent(for: sampleBookUrl)
+        let chapterUseCase = getChapterContentUseCase
+        await Task.detached(priority: .utility) {
+            Self.writeSampleChaptersContent(for: sampleBookUrl, using: chapterUseCase)
+        }.value
         notifyBookshelfNeedsRefresh()
     }
 
-    private func seedSampleChaptersContent(for bookUrl: String) {
+    private nonisolated static func writeSampleChaptersContent(
+        for bookUrl: String,
+        using chapterUseCase: GetChapterContentUseCase) {
         let sampleContent = """
         　　夜幕降临，微凉的晚风吹拂过荒野，带来了远处不知名野兽的低沉吼声。
         　　卢米安站在高耸的崖壁顶端，俯瞰着下方若隐若现的村落灯火。在这个充满神秘与超凡的世界里，每一个看似宁静的黑夜背后，都潜藏着凡人难以窥见的波诡云谲。
@@ -66,8 +71,8 @@ extension AppEnvironment {
         　　“你比约定的时间晚了两分钟，卢米安。”对方的声音低沉而温和，却莫名给人一种置身于教堂忏悔室般的压力。
         　　卢米安拉开木椅坐下，从风衣内袋取出那张折叠整齐的羊皮纸：“因为街口多出了几个陌生的面孔，我绕了两条街才确认没有尾巴。”
         """
-        getChapterContentUseCase.saveChapterCache(content: sampleContent, bookUrl: bookUrl, index: 0)
-        getChapterContentUseCase.saveChapterCache(content: chapterTwoContent, bookUrl: bookUrl, index: 1)
-        getChapterContentUseCase.saveChapterCache(content: chapterThreeContent, bookUrl: bookUrl, index: 2)
+        chapterUseCase.saveChapterCache(content: sampleContent, bookUrl: bookUrl, index: 0)
+        chapterUseCase.saveChapterCache(content: chapterTwoContent, bookUrl: bookUrl, index: 1)
+        chapterUseCase.saveChapterCache(content: chapterThreeContent, bookUrl: bookUrl, index: 2)
     }
 }

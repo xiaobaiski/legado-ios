@@ -26,3 +26,11 @@ public protocol BookmarkRepository: Sendable {
     /// 重命名书籍元数据后同步更新关联书签的书名与作者
     func updateBookMetadata(bookUrl: String, bookName: String, bookAuthor: String) async throws
 }
+
+public extension BookmarkRepository {
+    func saveBookmarks(_ bookmarks: [Bookmark]) async throws {
+        for bookmark in bookmarks {
+            try await saveBookmark(bookmark)
+        }
+    }
+}

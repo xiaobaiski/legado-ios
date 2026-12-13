@@ -22,9 +22,16 @@ public struct ReaderTypographyPanel: View {
     let onOpenMoreSettings: () -> Void
     let onToggleAutoPage: () -> Void
 
+    @Environment(\.colorScheme) var colorScheme
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
     @State private var selectedTab: PanelTab = .layout
     @State private var lockHorizontalMargins = false
+    @State var draftConfig: ReaderConfig?
+    @State var lastLiveCommitAt: Date = .distantPast
+
+    var activeConfig: ReaderConfig {
+        draftConfig ?? config
+    }
 
     public init(
         config: ReaderConfig,
@@ -75,8 +82,13 @@ public struct ReaderTypographyPanel: View {
         .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
         .overlay(
             RoundedRectangle(cornerRadius: 18, style: .continuous)
-                .stroke(.white.opacity(0.18), lineWidth: 0.5))
+                .stroke(
+                    colorScheme == .dark ? Color.white.opacity(0.15) : Color.white.opacity(0.35),
+                    lineWidth: 0.5))
         .shadow(color: .black.opacity(0.12), radius: 10, y: 4)
+        .onDisappear {
+            commitDraftIfNeeded()
+        }
     }
 }
 
@@ -105,7 +117,7 @@ private extension ReaderTypographyPanel {
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(spacing: 6) {
                     ForEach(ReaderFontWeight.allCases) { weight in
-                        let isSelected = config.fontWeight == weight
+                        let isSelected = activeConfig.fontWeight == weight
                         Button {
                             update {
                                 $0.fontWeight = weight
@@ -149,7 +161,7 @@ private extension ReaderTypographyPanel {
                     .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
             }
 
-            Text("\(Int(config.fontSize))")
+            Text("\(Int(activeConfig.fontSize))")
                 .font(.subheadline.weight(.semibold).monospacedDigit())
                 .frame(width: 30)
 
@@ -178,7 +190,7 @@ private extension ReaderTypographyPanel {
 
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(spacing: 8) {
-                    fontChip(title: "系统默认", isSelected: config.customFontName == nil) {
+                    fontChip(title: "系统默认", isSelected: activeConfig.customFontName == nil) {
                         update {
                             $0.customFontName = nil
                             $0.customFontDisplayName = nil
@@ -186,16 +198,16 @@ private extension ReaderTypographyPanel {
                         }
                     }
 
-                    if let customPS = config.customFontName,
+                    if let customPS = activeConfig.customFontName,
                        !customPS.isEmpty,
                        !importedPostScriptNames.contains(customPS) {
-                        fontChip(title: config.customFontDisplayName ?? customPS, isSelected: true) {
+                        fontChip(title: activeConfig.customFontDisplayName ?? customPS, isSelected: true) {
                             onOpenFontImporter()
                         }
                     }
 
                     ForEach(importedFonts) { font in
-                        let isSelected = config.customFontName == font.postScriptName
+                        let isSelected = activeConfig.customFontName == font.postScriptName
                         fontChip(title: font.displayName, isSelected: isSelected) {
                             onSelectCustomFont(font)
                         }
@@ -232,7 +244,7 @@ private extension ReaderTypographyPanel {
                 .overlay(
                     Capsule(style: .continuous)
                         .stroke(
-                            isSelected ? Color.accentColor.opacity(0.4) : Color.white.opacity(0.12),
+                            isSelected ? Color.accentColor.opacity(0.4) : unselectedChipBorder,
                             lineWidth: 0.5))
         }
         .buttonStyle(.plain)
@@ -240,30 +252,24 @@ private extension ReaderTypographyPanel {
 
     var spacingSliders: some View {
         VStack(spacing: 8) {
-            sliderRow(
+            bufferedSliderRow(
                 title: "行距",
-                valueText: "\(Int(config.lineSpacing))",
-                value: Binding(
-                    get: { Double(config.lineSpacing) },
-                    set: { newValue in update { $0.lineSpacing = CGFloat(newValue) } }),
+                valueText: "\(Int(activeConfig.lineSpacing))",
+                value: draftBinding { Double($0.lineSpacing) } set: { $0.lineSpacing = CGFloat($1) },
                 range: 0 ... 24,
                 step: 1)
 
-            sliderRow(
+            bufferedSliderRow(
                 title: "段距",
-                valueText: "\(Int(config.paragraphSpacing))",
-                value: Binding(
-                    get: { Double(config.paragraphSpacing) },
-                    set: { newValue in update { $0.paragraphSpacing = CGFloat(newValue) } }),
+                valueText: "\(Int(activeConfig.paragraphSpacing))",
+                value: draftBinding { Double($0.paragraphSpacing) } set: { $0.paragraphSpacing = CGFloat($1) },
                 range: 0 ... 32,
                 step: 1)
 
-            sliderRow(
+            bufferedSliderRow(
                 title: "字距",
-                valueText: String(format: "%.1f", config.letterSpacing),
-                value: Binding(
-                    get: { Double(config.letterSpacing) },
-                    set: { newValue in update { $0.letterSpacing = CGFloat(newValue) } }),
+                valueText: String(format: "%.1f", activeConfig.letterSpacing),
+                value: draftBinding { Double($0.letterSpacing) } set: { $0.letterSpacing = CGFloat($1) },
                 range: -1 ... 6,
                 step: 0.5)
         }
@@ -271,57 +277,37 @@ private extension ReaderTypographyPanel {
 
     var marginControlsSection: some View {
         VStack(spacing: 10) {
-            sliderRow(
+            bufferedSliderRow(
                 title: "上边距",
-                labelWidth: 44,
-                valueText: "\(Int(config.topMargin))",
-                value: Binding(
-                    get: { Double(config.topMargin) },
-                    set: { newValue in update { $0.topMargin = CGFloat(newValue) } }),
+                valueText: "\(Int(activeConfig.topMargin))",
+                value: draftBinding { Double($0.topMargin) } set: { $0.topMargin = CGFloat($1) },
                 range: 0 ... 100,
                 step: 2)
 
-            sliderRow(
+            bufferedSliderRow(
                 title: "下边距",
-                labelWidth: 44,
-                valueText: "\(Int(config.bottomMargin))",
-                value: Binding(
-                    get: { Double(config.bottomMargin) },
-                    set: { newValue in update { $0.bottomMargin = CGFloat(newValue) } }),
+                valueText: "\(Int(activeConfig.bottomMargin))",
+                value: draftBinding { Double($0.bottomMargin) } set: { $0.bottomMargin = CGFloat($1) },
                 range: 0 ... 100,
                 step: 2)
 
-            sliderRow(
+            bufferedSliderRow(
                 title: "左边距",
-                labelWidth: 44,
-                valueText: "\(Int(config.leftMargin))",
-                value: Binding(
-                    get: { Double(config.leftMargin) },
-                    set: { newValue in
-                        update {
-                            $0.leftMargin = CGFloat(newValue)
-                            if lockHorizontalMargins {
-                                $0.rightMargin = CGFloat(newValue)
-                            }
-                        }
-                    }),
+                valueText: "\(Int(activeConfig.leftMargin))",
+                value: draftBinding { Double($0.leftMargin) } set: {
+                    $0.leftMargin = CGFloat($1)
+                    if lockHorizontalMargins { $0.rightMargin = CGFloat($1) }
+                },
                 range: 0 ... 120,
                 step: 2)
 
-            sliderRow(
+            bufferedSliderRow(
                 title: "右边距",
-                labelWidth: 44,
-                valueText: "\(Int(config.rightMargin))",
-                value: Binding(
-                    get: { Double(config.rightMargin) },
-                    set: { newValue in
-                        update {
-                            $0.rightMargin = CGFloat(newValue)
-                            if lockHorizontalMargins {
-                                $0.leftMargin = CGFloat(newValue)
-                            }
-                        }
-                    }),
+                valueText: "\(Int(activeConfig.rightMargin))",
+                value: draftBinding { Double($0.rightMargin) } set: {
+                    $0.rightMargin = CGFloat($1)
+                    if lockHorizontalMargins { $0.leftMargin = CGFloat($1) }
+                },
                 range: 0 ... 120,
                 step: 2)
 
@@ -340,15 +326,21 @@ private extension ReaderTypographyPanel {
                         lockHorizontalMargins.toggle()
                     }
 
-                marginToggleChip(title: "页眉", icon: "rectangle.topthird.inset.filled", isOn: config.showHeader) {
-                    update { $0.showHeader.toggle() }
+                marginToggleChip(
+                    title: "页眉",
+                    icon: "rectangle.topthird.inset.filled",
+                    isOn: activeConfig.showHeader) {
+                        update { $0.showHeader.toggle() }
                 }
 
-                marginToggleChip(title: "页脚", icon: "rectangle.bottomthird.inset.filled", isOn: config.showFooter) {
-                    update { $0.showFooter.toggle() }
+                marginToggleChip(
+                    title: "页脚",
+                    icon: "rectangle.bottomthird.inset.filled",
+                    isOn: activeConfig.showFooter) {
+                        update { $0.showFooter.toggle() }
                 }
 
-                let hasDivider = config.showHeaderDivider || config.showFooterDivider
+                let hasDivider = activeConfig.showHeaderDivider || activeConfig.showFooterDivider
                 marginToggleChip(title: "分隔线", icon: "minus", isOn: hasDivider) {
                     let next = !hasDivider
                     update {
@@ -382,7 +374,7 @@ private extension ReaderTypographyPanel {
                 .frame(width: 34, alignment: .leading)
 
             ForEach([0, 1, 2], id: \.self) { indent in
-                let isSelected = config.paragraphIndent == indent
+                let isSelected = activeConfig.paragraphIndent == indent
                 let label = indent == 0 ? "无" : "\(indent)字"
                 Button {
                     update { $0.paragraphIndent = indent }
@@ -405,8 +397,8 @@ private extension ReaderTypographyPanel {
                 update { $0.isTextJustified.toggle() }
             } label: {
                 Label(
-                    config.isTextJustified ? "两端对齐" : "左对齐",
-                    systemImage: config.isTextJustified ? "text.justify" : "text.alignleft")
+                    activeConfig.isTextJustified ? "两端对齐" : "左对齐",
+                    systemImage: activeConfig.isTextJustified ? "text.justify" : "text.alignleft")
                     .font(.caption.weight(.medium))
                     .foregroundStyle(Color.accentColor)
                     .padding(.horizontal, 10)
@@ -427,7 +419,7 @@ private extension ReaderTypographyPanel {
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(spacing: 8) {
                     ForEach(PageTurnMode.allCases) { mode in
-                        let isSelected = config.pageTurnMode == mode
+                        let isSelected = activeConfig.pageTurnMode == mode
                         Button {
                             update { $0.pageTurnMode = mode }
                         } label: {
@@ -445,7 +437,7 @@ private extension ReaderTypographyPanel {
                                 .overlay(
                                     Capsule(style: .continuous)
                                         .stroke(
-                                            isSelected ? Color.accentColor.opacity(0.4) : Color.white.opacity(0.12),
+                                            isSelected ? Color.accentColor.opacity(0.4) : unselectedChipBorder,
                                             lineWidth: 0.5))
                         }
                         .buttonStyle(.plain)
@@ -455,9 +447,8 @@ private extension ReaderTypographyPanel {
         }
     }
 
-    func sliderRow(
+    func bufferedSliderRow(
         title: String,
-        labelWidth: CGFloat = 34,
         valueText: String,
         value: Binding<Double>,
         range: ClosedRange<Double>,
@@ -466,10 +457,14 @@ private extension ReaderTypographyPanel {
             Text(title)
                 .font(.caption.weight(.medium))
                 .foregroundStyle(.secondary)
-                .frame(width: labelWidth, alignment: .leading)
+                .frame(width: 42, alignment: .leading)
 
-            Slider(value: value, in: range, step: step)
-                .tint(.accentColor)
+            Slider(value: value, in: range, step: step) { isEditing in
+                if !isEditing {
+                    commitDraftIfNeeded()
+                }
+            }
+            .tint(.accentColor)
 
             Text(valueText)
                 .font(.caption.monospacedDigit())
@@ -480,8 +475,13 @@ private extension ReaderTypographyPanel {
 }
 
 extension ReaderTypographyPanel {
+    var unselectedChipBorder: Color {
+        colorScheme == .dark ? Color.white.opacity(0.15) : Color.primary.opacity(0.12)
+    }
+
     func update(_ mutate: (inout ReaderConfig) -> Void) {
-        var next = config
+        var next = draftConfig ?? config
+        draftConfig = nil
         mutate(&next)
         onUpdateConfig(next)
     }

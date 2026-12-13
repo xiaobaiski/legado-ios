@@ -26,3 +26,11 @@ public protocol BookRepository: Sendable {
     /// 更新或保存阅读记录
     func saveReadRecord(_ record: ReadRecord) async throws
 }
+
+public extension BookRepository {
+    func saveBooks(_ books: [Book]) async throws {
+        for book in books {
+            try await saveBook(book)
+        }
+    }
+}

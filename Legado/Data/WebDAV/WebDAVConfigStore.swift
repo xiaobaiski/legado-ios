@@ -58,9 +58,10 @@ public enum WebDAVConfigStore {
         if let resolvedStore {
             if config.password.isEmpty {
                 resolvedStore.deletePassword(account: passwordAccount)
-            } else if resolvedStore.savePassword(config.password, account: passwordAccount) {
-                configToPersist.password = ""
+            } else if !resolvedStore.savePassword(config.password, account: passwordAccount) {
+                LegadoLog.webdav.error("WebDAV Keychain 保存失败，已拒绝将密码明文落盘至 UserDefaults")
             }
+            configToPersist.password = ""
         }
         if let data = try? JSONEncoder().encode(configToPersist) {
             defaults.set(data, forKey: storageKey)

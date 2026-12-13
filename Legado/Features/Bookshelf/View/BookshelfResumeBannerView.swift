@@ -2,6 +2,8 @@ import SwiftUI
 
 /// 书架顶部「继续阅读」液态玻璃快捷卡片
 struct BookshelfResumeBannerView: View {
+    @Environment(\.colorScheme) private var colorScheme
+
     let book: Book
     let onTap: () -> Void
 
@@ -17,7 +19,7 @@ struct BookshelfResumeBannerView: View {
     var body: some View {
         Button(action: onTap) {
             HStack(spacing: 12) {
-                BookCoverImage(coverUrl: book.coverUrl) {
+                BookCoverImage(coverUrl: book.coverUrl, targetPixelSize: 160) {
                     BookDefaultCoverView(title: book.name, author: book.author, compact: true)
                 }
                 .frame(width: 40, height: 54)
@@ -56,7 +58,9 @@ struct BookshelfResumeBannerView: View {
             .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
             .overlay(
                 RoundedRectangle(cornerRadius: 16, style: .continuous)
-                    .stroke(Color.white.opacity(0.22), lineWidth: 0.5))
+                    .stroke(
+                        colorScheme == .dark ? Color.white.opacity(0.18) : Color.primary.opacity(0.10),
+                        lineWidth: 0.5))
         }
         .buttonStyle(.plain)
     }

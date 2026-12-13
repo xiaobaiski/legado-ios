@@ -73,6 +73,12 @@ extension ReaderViewModel {
         case .repaginate:
             repaginateCurrentChapter()
 
+        case let .saveQuickPurifyRule(target, replacement):
+            handleSaveQuickPurifyRule(target: target, replacement: replacement)
+
+        case let .recordReadingSession(durationSeconds):
+            handleRecordReadingSession(durationSeconds: durationSeconds)
+
         default:
             break
         }
@@ -82,11 +88,12 @@ extension ReaderViewModel {
         guard !urls.isEmpty else { return }
         Task { [weak self] in
             let outcome = await Task.detached(priority: .userInitiated) {
+                defer { LocalFontManager.shared.cleanupStagingFiles(for: urls) }
                 var imported: [ImportedFont] = []
                 var lastError: Error?
                 for url in urls {
                     do {
-                        let fonts = try LocalFontManager.shared.importFonts(from: url)
+                        let fonts = try LocalFontManager.shared.importFonts(from: url, cleanupStaging: false)
                         imported.append(contentsOf: fonts)
                     } catch {
                         lastError = error
@@ -118,20 +125,27 @@ extension ReaderViewModel {
     }
 
     func handleDeleteImportedFont(_ font: ImportedFont) {
-        do {
-            let removedNames = try LocalFontManager.shared.deleteFont(font)
-            let updatedFonts = LocalFontManager.shared.listImportedFonts()
-            updateState { $0.importedFonts = updatedFonts }
-            if let active = state.config.customFontName, removedNames.contains(active) {
-                var updated = state.config
-                updated.customFontName = nil
-                updated.customFontDisplayName = nil
-                applyNewConfig(updated, triggerHaptic: true)
+        Task { [weak self] in
+            do {
+                let outcome = try await Task.detached(priority: .userInitiated) {
+                    let removedNames = try LocalFontManager.shared.deleteFont(font)
+                    let updatedFonts = LocalFontManager.shared.listImportedFonts()
+                    return (removedNames: removedNames, updatedFonts: updatedFonts)
+                }.value
+                guard let self else { return }
+                self.updateState { $0.importedFonts = outcome.updatedFonts }
+                if let active = self.state.config.customFontName, outcome.removedNames.contains(active) {
+                    var updated = self.state.config
+                    updated.customFontName = nil
+                    updated.customFontDisplayName = nil
+                    updated.fontFamily = .system
+                    self.applyNewConfig(updated, triggerHaptic: true)
+                }
+                self.emitEffect(.showToast("已删除字体「\(font.displayName)」"))
+                self.emitHapticIfEnabled()
+            } catch {
+                self?.emitEffect(.showToast("删除字体失败: \(error.localizedDescription)"))
             }
-            emitEffect(.showToast("已删除字体「\(font.displayName)」"))
-            emitHapticIfEnabled()
-        } catch {
-            emitEffect(.showToast("删除字体失败: \(error.localizedDescription)"))
         }
     }
 
@@ -198,6 +212,7 @@ extension ReaderViewModel {
     }
 
     func handleAppDidBecomeActive() {
+        guard explicitInitialChapterIndex == nil else { return }
         startRealtimeProgressPull(for: state.book)
     }
 
@@ -212,14 +227,52 @@ extension ReaderViewModel {
 
     func reloadExternalReaderConfig() {
         let latest = ReaderConfigStore.load()
-        let old = state.config
-        guard latest != old else { return }
-        let needsRepagination = latest.requiresRepagination(comparedTo: old)
-        updateState { $0.config = latest }
-        if needsRepagination {
-            paginatedChapterCache.removeAll()
-            repaginateCurrentChapter()
+        if latest != state.config {
+            updateState { $0.config = latest }
         }
+        rulesVersion += 1
+        paginatedChapterCache.removeAll()
+        textLayoutEngine.clearRenderCache()
+        repaginateCurrentChapter()
+    }
+
+    private func handleSaveQuickPurifyRule(target: String, replacement: String) {
+        let cleanTarget = target.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleanTarget.isEmpty else { return }
+        let bookName = state.book.name
+        let rule = ReplaceRule(
+            name: "快捷净化：\(String(cleanTarget.prefix(12)))",
+            group: "快捷净化",
+            pattern: cleanTarget,
+            replacement: replacement,
+            scope: bookName,
+            scopeTitle: false,
+            scopeContent: true,
+            isEnabled: true,
+            isRegex: false)
+        Task { [weak self] in
+            await Task.detached(priority: .userInitiated) {
+                _ = ReplaceRuleStore.shared.upsert(rule)
+            }.value
+            guard let self else { return }
+            if !self.state.config.enableReplaceRule {
+                var updated = self.state.config
+                updated.enableReplaceRule = true
+                self.applyNewConfig(updated, triggerHaptic: true)
+            }
+            self.notifyRulesChanged()
+            self.emitEffect(.showToast("已添加净化规则并立即重排"))
+        }
+    }
+
+    private func handleRecordReadingSession(durationSeconds: TimeInterval) {
+        guard durationSeconds >= 2, !state.book.disableReadRecord else { return }
+        let bookName = state.book.name
+        let bookAuthor = state.book.author
+        ReadRecordStore.shared.recordSession(
+            bookName: bookName,
+            bookAuthor: bookAuthor,
+            durationSeconds: durationSeconds)
     }
 }
 

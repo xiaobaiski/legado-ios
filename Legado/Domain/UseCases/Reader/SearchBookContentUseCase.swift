@@ -24,33 +24,17 @@ public final class SearchBookContentUseCase: Sendable {
                 }
 
                 var matchCount = 0
-
                 for chapter in chapters {
                     if Task.isCancelled || matchCount >= maxMatches {
                         break
                     }
-
-                    guard let rawContent = try? await getChapterContentUseCase.execute(
-                        chapter: chapter,
-                        origin: book.origin,
-                        forceRefresh: false), !rawContent.isEmpty else {
-                        continue
-                    }
-
-                    let built = TextLayoutEngine.shared.buildPaginatedFullText(
-                        chapterTitle: chapter.title,
-                        content: rawContent,
-                        config: resolvedConfig,
-                        bookName: book.name,
-                        bookOrigin: book.origin)
-
-                    let matches = Self.extractMatches(
+                    let chapterMatches = await Self.searchChapter(
+                        chapter,
                         keyword: convertedKeyword,
-                        content: built.fullText,
-                        startLocation: built.titlePrefixLength,
-                        chapter: chapter)
-
-                    for match in matches {
+                        book: book,
+                        config: resolvedConfig,
+                        getChapterContentUseCase: getChapterContentUseCase)
+                    for match in chapterMatches {
                         if Task.isCancelled || matchCount >= maxMatches {
                             break
                         }
@@ -58,7 +42,6 @@ public final class SearchBookContentUseCase: Sendable {
                         matchCount += 1
                     }
                 }
-
                 continuation.finish()
             }
 
@@ -66,6 +49,36 @@ public final class SearchBookContentUseCase: Sendable {
                 task.cancel()
             }
         }
+    }
+
+    private static func searchChapter(
+        _ chapter: Chapter,
+        keyword: String,
+        book: Book,
+        config: ReaderConfig,
+        getChapterContentUseCase: GetChapterContentUseCase) async -> [BookSearchMatch] {
+        guard let rawContent = try? await getChapterContentUseCase.execute(
+            chapter: chapter,
+            origin: book.origin,
+            forceRefresh: false,
+            cacheInMemory: false),
+              !rawContent.isEmpty,
+              !Task.isCancelled else {
+            return []
+        }
+
+        let built = TextLayoutEngine.shared.buildPaginatedFullText(
+            chapterTitle: chapter.title,
+            content: rawContent,
+            config: config,
+            bookName: book.name,
+            bookOrigin: book.origin)
+
+        return extractMatches(
+            keyword: keyword,
+            content: built.fullText,
+            startLocation: built.titlePrefixLength,
+            chapter: chapter)
     }
 
     private static func extractMatches(

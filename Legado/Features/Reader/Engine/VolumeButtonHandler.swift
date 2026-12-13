@@ -7,11 +7,15 @@ import UIKit
 public final class VolumeButtonHandler: NSObject {
     nonisolated(unsafe) private var observation: NSKeyValueObservation?
     nonisolated(unsafe) private var interruptionObserver: NSObjectProtocol?
+    nonisolated(unsafe) private var resetTask: Task<Void, Never>?
+    nonisolated(unsafe) private var teardownTask: Task<Void, Never>?
     private weak var hiddenVolumeView: MPVolumeView?
     private weak var volumeSlider: UISlider?
     private var baselineVolume: Float = 0.5
+    private var lastObservedVolume: Float = 0.5
     private var originalUserVolume: Float?
     private var isResetting = false
+    private var resetGeneration = 0
     private var isActive = false
 
     private var onVolumeUp: (() -> Void)?
@@ -22,6 +26,10 @@ public final class VolumeButtonHandler: NSObject {
     }
 
     deinit {
+        resetTask?.cancel()
+        resetTask = nil
+        teardownTask?.cancel()
+        teardownTask = nil
         observation?.invalidate()
         observation = nil
         if let interruptionObserver {
@@ -37,12 +45,15 @@ public final class VolumeButtonHandler: NSObject {
         self.onVolumeDown = onVolumeDown
         guard !isActive else { return }
         isActive = true
+        teardownTask?.cancel()
+        teardownTask = nil
 
         activateAudioSession()
         installHiddenVolumeView()
 
         let current = AVAudioSession.sharedInstance().outputVolume
         originalUserVolume = current
+        lastObservedVolume = current
         // 尽量保留用户当前媒体音量，仅在贴边 0.0 / 1.0 时微调 0.0625 以便检测双向按键
         let safeBaseline: Float
         if current <= 0.01 {
@@ -58,7 +69,9 @@ public final class VolumeButtonHandler: NSObject {
             DispatchQueue.main.async { [weak self] in
                 guard let self, self.isActive else { return }
                 self.locateVolumeSliderIfNeeded()
-                self.applySliderVolume(safeBaseline)
+                if self.applySliderVolume(safeBaseline) {
+                    self.lastObservedVolume = safeBaseline
+                }
             }
         }
 
@@ -86,6 +99,11 @@ public final class VolumeButtonHandler: NSObject {
     }
 
     public func stop() {
+        resetTask?.cancel()
+        resetTask = nil
+        resetGeneration += 1
+        isResetting = false
+
         guard isActive else { return }
         isActive = false
         observation?.invalidate()
@@ -95,16 +113,31 @@ public final class VolumeButtonHandler: NSObject {
             self.interruptionObserver = nil
         }
 
+        let viewToRemove = hiddenVolumeView
+        var restored = false
         if let originalUserVolume, abs(originalUserVolume - baselineVolume) > 0.005 {
-            applySliderVolume(originalUserVolume)
+            restored = applySliderVolume(originalUserVolume)
         }
         originalUserVolume = nil
-
-        hiddenVolumeView?.removeFromSuperview()
         hiddenVolumeView = nil
         volumeSlider = nil
         onVolumeUp = nil
         onVolumeDown = nil
+
+        if restored, let viewToRemove {
+            teardownTask?.cancel()
+            teardownTask = Task { @MainActor [weak self] in
+                try? await Task.sleep(nanoseconds: 150_000_000)
+                guard !Task.isCancelled else { return }
+                viewToRemove.removeFromSuperview()
+                if self?.isActive != true {
+                    Self.deactivateAudioSession()
+                }
+            }
+        } else {
+            viewToRemove?.removeFromSuperview()
+            Self.deactivateAudioSession()
+        }
     }
 
     private func activateAudioSession() {
@@ -117,10 +150,17 @@ public final class VolumeButtonHandler: NSObject {
         }
     }
 
+    private static func deactivateAudioSession() {
+        try? AVAudioSession.sharedInstance().setActive(false, options: [.notifyOthersOnDeactivation])
+    }
+
     private func handleVolumeChanged(newVolume: Float) {
         guard isActive, !isResetting else { return }
-        let delta = newVolume - baselineVolume
+        locateVolumeSliderIfNeeded()
+        let reference = volumeSlider != nil ? baselineVolume : lastObservedVolume
+        let delta = newVolume - reference
         guard abs(delta) >= 0.005 else { return }
+        lastObservedVolume = newVolume
 
         if delta > 0 {
             onVolumeUp?()
@@ -128,16 +168,22 @@ public final class VolumeButtonHandler: NSObject {
             onVolumeDown?()
         }
 
-        applySliderVolume(baselineVolume)
+        if applySliderVolume(baselineVolume) {
+            lastObservedVolume = baselineVolume
+        }
     }
 
     private func installHiddenVolumeView() {
-        guard hiddenVolumeView == nil,
-              let windowScene = UIApplication.shared.connectedScenes
-              .compactMap({ $0 as? UIWindowScene })
-              .first(where: { $0.activationState == .foregroundActive })
-              ?? UIApplication.shared.connectedScenes.compactMap({ $0 as? UIWindowScene }).first,
-              let keyWindow = windowScene.windows.first(where: \.isKeyWindow) ?? windowScene.windows.first else {
+        if let existing = hiddenVolumeView {
+            existing.removeFromSuperview()
+            hiddenVolumeView = nil
+            volumeSlider = nil
+        }
+        guard let windowScene = UIApplication.shared.connectedScenes
+            .compactMap({ $0 as? UIWindowScene })
+            .first(where: { $0.activationState == .foregroundActive })
+            ?? UIApplication.shared.connectedScenes.compactMap({ $0 as? UIWindowScene }).first,
+            let keyWindow = windowScene.windows.first(where: \.isKeyWindow) ?? windowScene.windows.first else {
             return
         }
 
@@ -145,7 +191,6 @@ public final class VolumeButtonHandler: NSObject {
         let volumeView = MPVolumeView(frame: CGRect(x: 0, y: 0, width: 1, height: 1))
         volumeView.alpha = 0.001
         volumeView.clipsToBounds = true
-        volumeView.showsRouteButton = false
         volumeView.isUserInteractionEnabled = false
         keyWindow.addSubview(volumeView)
         volumeView.layoutIfNeeded()
@@ -155,18 +200,35 @@ public final class VolumeButtonHandler: NSObject {
 
     private func locateVolumeSliderIfNeeded() {
         guard volumeSlider == nil, let hiddenVolumeView else { return }
-        volumeSlider = hiddenVolumeView.subviews.compactMap { $0 as? UISlider }.first
+        volumeSlider = Self.findSlider(in: hiddenVolumeView)
     }
 
-    private func applySliderVolume(_ value: Float) {
+    private static func findSlider(in view: UIView) -> UISlider? {
+        if let slider = view as? UISlider { return slider }
+        for subview in view.subviews {
+            if let slider = findSlider(in: subview) {
+                return slider
+            }
+        }
+        return nil
+    }
+
+    @discardableResult
+    private func applySliderVolume(_ value: Float) -> Bool {
         locateVolumeSliderIfNeeded()
-        guard let slider = volumeSlider else { return }
+        guard let slider = volumeSlider else { return false }
+        resetTask?.cancel()
+        resetGeneration += 1
+        let expectedGen = resetGeneration
         isResetting = true
         slider.setValue(value, animated: false)
         slider.sendActions(for: .touchUpInside)
-        Task { @MainActor [weak self] in
+        resetTask = Task { @MainActor [weak self] in
             try? await Task.sleep(nanoseconds: 120_000_000)
-            self?.isResetting = false
+            guard let self, !Task.isCancelled, self.resetGeneration == expectedGen else { return }
+            self.isResetting = false
+            self.resetTask = nil
         }
+        return true
     }
 }

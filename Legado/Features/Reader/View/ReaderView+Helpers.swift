@@ -67,7 +67,11 @@ extension ReaderView {
             .padding(.vertical, 8)
             .background(.ultraThinMaterial)
             .clipShape(Capsule(style: .continuous))
-            .overlay(Capsule(style: .continuous).stroke(Color.white.opacity(0.22), lineWidth: 0.5))
+            .overlay(
+                Capsule(style: .continuous)
+                    .stroke(
+                        readerColorScheme == .dark ? Color.white.opacity(0.15) : Color.white.opacity(0.35),
+                        lineWidth: 0.5))
             .shadow(color: .black.opacity(0.12), radius: 8, y: 3)
             .padding(.bottom, 22)
         }
@@ -77,12 +81,8 @@ extension ReaderView {
     func flushReadingSession() {
         guard let start = readingSessionStart else { return }
         readingSessionStart = nil
-        guard !viewModel.state.book.disableReadRecord else { return }
         let elapsed = Date().timeIntervalSince(start)
-        ReadRecordStore.shared.recordSession(
-            bookName: viewModel.state.book.name,
-            bookAuthor: viewModel.state.book.author,
-            durationSeconds: elapsed)
+        viewModel.send(.recordReadingSession(durationSeconds: elapsed))
     }
 
     func handleScenePhaseChange(_ phase: ScenePhase) {
@@ -136,6 +136,10 @@ extension ReaderView {
 
     func applySystemDisplaySettings() {
         scheduleScreenKeepOnTimer()
+        applyBrightnessSettings()
+    }
+
+    func applyBrightnessSettings() {
         let config = viewModel.state.config
         guard let screen = activeWindowScreen else { return }
 
@@ -154,8 +158,13 @@ extension ReaderView {
 
     func scheduleScreenKeepOnTimer(onlyWhenCountingDown: Bool = false) {
         let duration = viewModel.state.config.keepScreenOnDuration
-        if onlyWhenCountingDown, duration == .system || duration == .always {
-            return
+        if onlyWhenCountingDown {
+            guard duration != .system, duration != .always else { return }
+            let now = Date()
+            guard now.timeIntervalSince(lastKeepOnResetAt) >= 10 else { return }
+            lastKeepOnResetAt = now
+        } else {
+            lastKeepOnResetAt = Date()
         }
         screenKeepOnTask?.cancel()
         screenKeepOnTask = nil
@@ -192,8 +201,11 @@ extension ReaderView {
     }
 
     var activeWindowScreen: UIScreen? {
+        if let hosted = windowSceneBox.scene?.screen {
+            return hosted
+        }
         let scenes = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
-        return (scenes.first(where: { $0.activationState == .foregroundActive }) ?? scenes.first)?.screen
+        return scenes.first(where: { $0.activationState == .foregroundActive })?.screen
     }
 
     func openSearchContentSheet() {
@@ -201,5 +213,43 @@ extension ReaderView {
             viewModel.send(.hideHUD)
             isSearchContentPresented = true
         }
+    }
+}
+
+@MainActor
+final class HostingWindowSceneBox {
+    weak var scene: UIWindowScene?
+}
+
+struct WindowSceneFinder: UIViewRepresentable {
+    let box: HostingWindowSceneBox
+    let onSceneAttached: () -> Void
+
+    func makeUIView(context _: Context) -> WindowSceneProbeView {
+        let view = WindowSceneProbeView()
+        view.isHidden = true
+        view.isUserInteractionEnabled = false
+        view.onWindowScene = { [weak box] scene in
+            guard let box, let scene, box.scene !== scene else { return }
+            box.scene = scene
+            onSceneAttached()
+        }
+        return view
+    }
+
+    func updateUIView(_ uiView: WindowSceneProbeView, context _: Context) {
+        if let scene = uiView.window?.windowScene, box.scene !== scene {
+            box.scene = scene
+            onSceneAttached()
+        }
+    }
+}
+
+final class WindowSceneProbeView: UIView {
+    var onWindowScene: ((UIWindowScene?) -> Void)?
+
+    override func didMoveToWindow() {
+        super.didMoveToWindow()
+        onWindowScene?(window?.windowScene)
     }
 }

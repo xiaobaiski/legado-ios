@@ -23,12 +23,15 @@ public final class ReaderViewModel: BaseMVIViewModel<ReaderState, ReaderIntent, 
     nonisolated(unsafe) var progressSaveTask: Task<Void, Never>?
     nonisolated(unsafe) var fontRefreshTask: Task<Void, Never>?
     nonisolated(unsafe) var warmPageTask: Task<Void, Never>?
+    nonisolated(unsafe) var boundsDebounceTask: Task<Void, Never>?
     var paginatedChapterCache: [ChapterPaginationCacheKey: CachedChapterEntry] = [:]
     var rulesVersion = 0
     let realtimeSyncService: WebDAVRealtimeSyncService?
     let explicitInitialChapterIndex: Int?
     var pendingRestoreOffset: Int?
     var pendingTargetPageIndex: Int?
+    var pendingLoadingChapterIndex: Int?
+    var pendingCustomFontNameToCheck: String?
     var navigationGeneration = 0
 
     deinit {
@@ -44,6 +47,7 @@ public final class ReaderViewModel: BaseMVIViewModel<ReaderState, ReaderIntent, 
         progressSaveTask?.cancel()
         fontRefreshTask?.cancel()
         warmPageTask?.cancel()
+        boundsDebounceTask?.cancel()
     }
 
     public init(
@@ -79,11 +83,17 @@ public final class ReaderViewModel: BaseMVIViewModel<ReaderState, ReaderIntent, 
             resolvedOffset = shouldRestoreOffset ? book.durChapterPos : nil
         }
         self.pendingRestoreOffset = resolvedOffset
+        let initialConfig = ReaderConfigStore.load()
+        if let customName = initialConfig.customFontName,
+           !customName.isEmpty,
+           UIFont(name: customName, size: 16) == nil {
+            self.pendingCustomFontNameToCheck = customName
+        }
 
         super.init(initialState: ReaderState(
             book: book,
             currentChapterIndex: startChapter,
-            config: ReaderConfigStore.load(),
+            config: initialConfig,
             isHUDVisible: showHUDInitially,
             isLoading: true,
             importedFonts: LocalFontManager.shared.cachedImportedFonts()))
@@ -97,7 +107,8 @@ public final class ReaderViewModel: BaseMVIViewModel<ReaderState, ReaderIntent, 
 
     override public func send(_ intent: ReaderIntent) {
         switch intent {
-        case .loadChapter, .nextPage, .prevPage, .jumpToPage, .syncScrollOffset, .jumpToChapterAndOffset:
+        case .loadChapter, .nextPage, .prevPage, .jumpToPage,
+             .syncScrollOffset, .acknowledgeScrollRestore, .jumpToChapterAndOffset:
             handleNavigationIntent(intent)
 
         case .toggleHUD, .hideHUD, .openToc, .closeToc:
@@ -108,7 +119,8 @@ public final class ReaderViewModel: BaseMVIViewModel<ReaderState, ReaderIntent, 
 
         case .updateConfig, .resetConfig, .openMoreSettings, .closeMoreSettings,
              .toggleAutoPage, .setAutoPageInterval, .importFonts, .selectCustomFont,
-             .deleteImportedFont, .refreshImportedFonts, .repaginate:
+             .deleteImportedFont, .refreshImportedFonts, .repaginate,
+             .saveQuickPurifyRule, .recordReadingSession:
             handleExtendedConfigIntent(intent)
 
         case let .updateScreenBounds(rect):
@@ -147,6 +159,10 @@ private extension ReaderViewModel {
 
         case let .syncScrollOffset(offset):
             handleSyncScrollOffset(offset)
+            return
+
+        case let .acknowledgeScrollRestore(chapterIndex, offset):
+            handleAcknowledgeScrollRestore(chapterIndex: chapterIndex, offset: offset)
             return
 
         default:
@@ -231,6 +247,8 @@ extension ReaderViewModel {
 
         loadChapterTask?.cancel()
         repaginateTask?.cancel()
+        prepaginateTask?.cancel()
+        boundsDebounceTask?.cancel()
         let chapter = state.chapters[chapterIndex]
         let bookOrigin = state.book.origin
         let bookName = state.book.name
@@ -244,6 +262,7 @@ extension ReaderViewModel {
             bounds: layoutBounds,
             config: configSnapshot)
 
+        pendingLoadingChapterIndex = chapterIndex
         pendingRestoreOffset = targetOffset
         pendingTargetPageIndex = targetOffset == nil ? targetPageIndex : nil
 
@@ -263,7 +282,9 @@ extension ReaderViewModel {
 
         updateState {
             $0.isLoading = true
-            $0.currentChapterIndex = chapterIndex
+            if $0.pages.isEmpty {
+                $0.currentChapterIndex = chapterIndex
+            }
         }
 
         startAsyncChapterLoad(ChapterLoadContext(
@@ -320,6 +341,9 @@ extension ReaderViewModel {
                 self.prepaginateAdjacentChapters(around: context.chapterIndex)
             } catch {
                 guard !Task.isCancelled else { return }
+                self.pendingLoadingChapterIndex = nil
+                self.pendingRestoreOffset = nil
+                self.pendingTargetPageIndex = nil
                 self.updateState { state in
                     state.isLoading = false
                     state.toastMessage = "加载章节失败: \(error.localizedDescription)"
@@ -336,9 +360,13 @@ extension ReaderViewModel {
               !getChapterContentUseCase.isChapterCached(bookUrl: chapter.bookUrl, index: chapter.index) else {
             return false
         }
+        pendingLoadingChapterIndex = nil
+        pendingRestoreOffset = nil
+        pendingTargetPageIndex = nil
         let message = "本机缺失章节正文文件，请在本机重新导入或通过 WebDAV「本地书籍文件」同步恢复"
         updateState { state in
             state.isLoading = false
+            state.currentChapterIndex = chapter.index
             state.pages = []
             state.chapterFullText = ""
             state.toastMessage = message
@@ -354,7 +382,9 @@ extension ReaderViewModel {
             applyInChapterPageChange(to: alignedCurrent + step)
             emitHapticIfEnabled()
         } else if state.currentChapterIndex + 1 < state.chapters.count {
-            loadChapterContent(chapterIndex: state.currentChapterIndex + 1, targetPageIndex: 0)
+            let nextChapter = state.currentChapterIndex + 1
+            guard !(state.isLoading && pendingLoadingChapterIndex == nextChapter) else { return }
+            loadChapterContent(chapterIndex: nextChapter, targetPageIndex: 0)
             emitHapticIfEnabled()
         } else {
             emitEffect(.showToast("已经是最后一页了"))
@@ -371,7 +401,9 @@ extension ReaderViewModel {
             applyInChapterPageChange(to: 0)
             emitHapticIfEnabled()
         } else if state.currentChapterIndex > 0 {
-            loadChapterContent(chapterIndex: state.currentChapterIndex - 1, targetPageIndex: Int.max)
+            let prevChapter = state.currentChapterIndex - 1
+            guard !(state.isLoading && pendingLoadingChapterIndex == prevChapter) else { return }
+            loadChapterContent(chapterIndex: prevChapter, targetPageIndex: Int.max)
             emitHapticIfEnabled()
         } else {
             emitEffect(.showToast("已经是第一页了"))

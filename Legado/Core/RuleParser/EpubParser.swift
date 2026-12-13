@@ -308,13 +308,15 @@ private extension EpubParser {
             return
         }
         let isBlock = blockTags.contains(tag)
-        if isBlock && !output.isEmpty && !output.hasSuffix("\n") {
-            output += "\n"
-        }
+        appendBlockBoundaryIfNeeded(to: &output, isBlock: isBlock)
         for child in element.getChildNodes() {
             collectText(from: child, into: &output)
         }
-        if isBlock && !output.isEmpty && !output.hasSuffix("\n") {
+        appendBlockBoundaryIfNeeded(to: &output, isBlock: isBlock)
+    }
+
+    static func appendBlockBoundaryIfNeeded(to output: inout String, isBlock: Bool) {
+        if isBlock, !output.isEmpty, !output.hasSuffix("\n") {
             output += "\n"
         }
     }

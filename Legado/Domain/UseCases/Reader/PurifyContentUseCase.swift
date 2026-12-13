@@ -8,6 +8,11 @@ public final class PurifyContentUseCase: @unchecked Sendable {
         cache.countLimit = 128
         return cache
     }()
+    private let dupTitleRegexCache: NSCache<NSString, NSRegularExpression> = {
+        let cache = NSCache<NSString, NSRegularExpression>()
+        cache.countLimit = 32
+        return cache
+    }()
 
     /// 默认全局广告、防盗水印与排版清理规则（兼容 Legado ReplaceRule）
     public static let defaultRules: [ReplaceRule] = [
@@ -148,20 +153,26 @@ public final class PurifyContentUseCase: @unchecked Sendable {
             : "(?:[\\s\\p{P}]|\(NSRegularExpression.escapedPattern(for: bookName)))*"
         let pattern = "^\(prefixGroup)\(escapedTitle)[\\t\\p{Zs}]*(?:\\n\\s*|$)"
 
-        let cacheKey = "dup:\(pattern)" as NSString
+        let cacheKey = pattern as NSString
         let compiledRegex: NSRegularExpression
-        if let cached = regexCache.object(forKey: cacheKey) {
+        if let cached = dupTitleRegexCache.object(forKey: cacheKey) {
             compiledRegex = cached
         } else if let created = try? NSRegularExpression(pattern: pattern, options: []) {
-            regexCache.setObject(created, forKey: cacheKey)
+            dupTitleRegexCache.setObject(created, forKey: cacheKey)
             compiledRegex = created
         } else {
             return content
         }
-        let fullRange = NSRange(location: 0, length: (content as NSString).length)
-        if let match = compiledRegex.firstMatch(in: content, options: [], range: fullRange),
+        let nsContent = content as NSString
+        let prefixBound = min(nsContent.length, 512)
+        let prefixRange = NSRange(location: 0, length: prefixBound)
+        let safePrefixRange = nsContent.rangeOfComposedCharacterSequences(for: prefixRange)
+        if let match = compiledRegex.firstMatch(
+            in: content,
+            options: [.withTransparentBounds],
+            range: safePrefixRange),
            match.range.location == 0 {
-            return (content as NSString).substring(from: match.range.length)
+            return nsContent.substring(from: match.range.length)
         }
         return content
     }
@@ -200,8 +211,10 @@ public final class PurifyContentUseCase: @unchecked Sendable {
         normalized = ReSegmentRules.applyPostPass(to: mergedLines.joined(separator: "\n"))
         return normalized.trimmingCharacters(in: .whitespacesAndNewlines)
     }
+}
 
-    private func applyRules(
+private extension PurifyContentUseCase {
+    func applyRules(
         to text: String,
         rules: [ReplaceRule],
         isTitle: Bool,
@@ -209,38 +222,46 @@ public final class PurifyContentUseCase: @unchecked Sendable {
         sourceUrl: String?) -> String {
         var result = text
         let orderedRules = rulesAlreadySorted(rules) ? rules : rules.sorted { $0.order < $1.order }
-        let activeRules = orderedRules.filter { rule in
-            guard rule.isEnabled, !rule.pattern.isEmpty else { return false }
-            if rule.isRegex, rule.pattern.hasSuffix("|"), !rule.pattern.hasSuffix("\\|") {
-                return false
-            }
-            if isTitle && !rule.scopeTitle { return false }
-            if !isTitle && !rule.scopeContent { return false }
-            return rule.matches(bookName: bookName, sourceUrl: sourceUrl)
-        }
-
-        for rule in activeRules {
-            if rule.isRegex {
-                guard let regex = cachedRegex(pattern: rule.pattern, caseSensitive: rule.isCaseSensitive) else {
-                    continue
-                }
-                result = replaceRegexWithTimeout(
-                    in: result,
-                    regex: regex,
-                    replacement: rule.replacement,
-                    timeoutMs: rule.timeoutMillisecond)
-            } else {
-                let options: NSString.CompareOptions = rule.isCaseSensitive ? [] : [.caseInsensitive]
-                result = result.replacingOccurrences(
-                    of: rule.pattern,
-                    with: rule.replacement,
-                    options: options)
-            }
+        for rule in orderedRules where shouldApplyRule(
+            rule,
+            isTitle: isTitle,
+            bookName: bookName,
+            sourceUrl: sourceUrl) {
+            result = applySingleRule(rule, to: result)
         }
         return result
     }
 
-    private func replaceRegexWithTimeout(
+    func shouldApplyRule(
+        _ rule: ReplaceRule,
+        isTitle: Bool,
+        bookName: String?,
+        sourceUrl: String?) -> Bool {
+        guard rule.isEnabled, !rule.pattern.isEmpty else { return false }
+        if rule.isRegex, rule.pattern.hasSuffix("|"), !rule.pattern.hasSuffix("\\|") {
+            return false
+        }
+        let matchesScopeFlag = isTitle ? rule.scopeTitle : rule.scopeContent
+        guard matchesScopeFlag else { return false }
+        return rule.matches(bookName: bookName, sourceUrl: sourceUrl)
+    }
+
+    func applySingleRule(_ rule: ReplaceRule, to text: String) -> String {
+        if rule.isRegex {
+            guard let regex = cachedRegex(pattern: rule.pattern, caseSensitive: rule.isCaseSensitive) else {
+                return text
+            }
+            return replaceRegexWithTimeout(
+                in: text,
+                regex: regex,
+                replacement: rule.replacement,
+                timeoutMs: rule.timeoutMillisecond)
+        }
+        let options: NSString.CompareOptions = rule.isCaseSensitive ? [] : [.caseInsensitive]
+        return text.replacingOccurrences(of: rule.pattern, with: rule.replacement, options: options)
+    }
+
+    func replaceRegexWithTimeout(
         in text: String,
         regex: NSRegularExpression,
         replacement: String,
@@ -252,12 +273,13 @@ public final class PurifyContentUseCase: @unchecked Sendable {
             : nil
         let output = NSMutableString()
         var lastLocation = 0
+        var didMatch = false
         var timedOut = false
         var progressTicks = 0
 
         regex.enumerateMatches(in: text, options: [.reportProgress], range: fullRange) { match, _, stop in
             progressTicks += 1
-            if let deadline, match != nil || (progressTicks & 63) == 0, CFAbsoluteTimeGetCurrent() > deadline {
+            if Self.hasExceededDeadline(deadline, hasMatch: match != nil, tick: progressTicks) {
                 timedOut = true
                 stop.pointee = true
                 return
@@ -269,12 +291,10 @@ public final class PurifyContentUseCase: @unchecked Sendable {
                 output.append(nsText.substring(with: prefixRange))
                 output.append(regex.replacementString(for: match, in: text, offset: 0, template: replacement))
                 lastLocation = range.location + range.length
+                didMatch = true
             }
         }
-        if timedOut {
-            return text
-        }
-        if lastLocation == 0 {
+        if timedOut || !didMatch {
             return text
         }
         if lastLocation < nsText.length {
@@ -283,7 +303,13 @@ public final class PurifyContentUseCase: @unchecked Sendable {
         return output as String
     }
 
-    private func rulesAlreadySorted(_ rules: [ReplaceRule]) -> Bool {
+    static func hasExceededDeadline(_ deadline: CFAbsoluteTime?, hasMatch: Bool, tick: Int) -> Bool {
+        guard let deadline else { return false }
+        guard hasMatch || (tick & 63) == 0 else { return false }
+        return CFAbsoluteTimeGetCurrent() > deadline
+    }
+
+    func rulesAlreadySorted(_ rules: [ReplaceRule]) -> Bool {
         guard rules.count > 1 else { return true }
         for index in 1 ..< rules.count where rules[index].order < rules[index - 1].order {
             return false
@@ -291,7 +317,7 @@ public final class PurifyContentUseCase: @unchecked Sendable {
         return true
     }
 
-    private func cachedRegex(pattern: String, caseSensitive: Bool) -> NSRegularExpression? {
+    func cachedRegex(pattern: String, caseSensitive: Bool) -> NSRegularExpression? {
         let key = "\(caseSensitive ? "1" : "0"):\(pattern)" as NSString
         if let cached = regexCache.object(forKey: key) {
             return cached

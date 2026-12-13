@@ -130,6 +130,7 @@ public struct WebDAVBookFileEntry: Codable, Equatable, Sendable {
     public let archiveFileName: String
     public let chapterCount: Int
     public let updatedAt: Int64
+    public let contentHash: String?
 
     public init(
         bookUrl: String,
@@ -137,13 +138,15 @@ public struct WebDAVBookFileEntry: Codable, Equatable, Sendable {
         author: String,
         archiveFileName: String,
         chapterCount: Int,
-        updatedAt: Int64) {
+        updatedAt: Int64,
+        contentHash: String? = nil) {
         self.bookUrl = bookUrl
         self.name = name
         self.author = author
         self.archiveFileName = archiveFileName
         self.chapterCount = chapterCount
         self.updatedAt = updatedAt
+        self.contentHash = contentHash
     }
 }
 
@@ -215,7 +218,7 @@ public struct WebDAVBackupBundle: Codable, Sendable {
     public init(
         version: Int = 2,
         backupTime: Date = Date(),
-        appVersion: String = "1.4.2",
+        appVersion: String = "1.4.3",
         books: [Book] = [],
         replaceRules: [ReplaceRule] = [],
         txtTocRules: [TxtTocRule]? = nil,

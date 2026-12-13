@@ -3,6 +3,7 @@ import UniformTypeIdentifiers
 
 /// Legado 兼容替换净化规则管理视图
 public struct ReplaceRuleManageView: View {
+    @EnvironmentObject private var environment: AppEnvironment
     @StateObject private var viewModel = ReplaceRuleManageViewModel()
     @State private var editingRule: ReplaceRule?
     @State private var isShowingJsonPicker = false
@@ -15,15 +16,20 @@ public struct ReplaceRuleManageView: View {
     }
 
     public var body: some View {
-        List {
-            if viewModel.rules.isEmpty {
+        Group {
+            if viewModel.isLoading && viewModel.rules.isEmpty {
+                ProgressView("正在加载净化规则...")
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else if viewModel.rules.isEmpty {
                 ContentUnavailableView(
                     "暂无替换净化规则",
                     systemImage: "wand.and.stars",
                     description: Text("点击右上角新增规则或导入 Legado 替换净化 JSON"))
             } else {
-                ForEach(viewModel.rules) { rule in
-                    ruleRow(rule)
+                List {
+                    ForEach(viewModel.rules) { rule in
+                        ruleRow(rule)
+                    }
                 }
             }
         }
@@ -71,9 +77,13 @@ public struct ReplaceRuleManageView: View {
         }
         .onAppear {
             viewModel.onRulesMutated = onRulesChanged
+            viewModel.reload()
+        }
+        .onReceive(environment.rulesRefreshSubject) { _ in
+            viewModel.reload()
         }
         .sheet(item: $editingRule) { rule in
-            ReplaceRuleEditorSheet(rule: rule, viewModel: viewModel) { saved in
+            ReplaceRuleEditorSheet(rule: rule) { saved in
                 viewModel.save(saved)
             }
         }
@@ -107,9 +117,15 @@ public struct ReplaceRuleManageView: View {
                     .foregroundStyle(.white)
                     .padding(.horizontal, 16)
                     .padding(.vertical, 8)
-                    .background(.ultraThinMaterial)
-                    .background(Color.black.opacity(0.6))
+                    .background {
+                        ZStack {
+                            Rectangle().fill(.ultraThinMaterial)
+                            Color.black.opacity(0.58)
+                        }
+                    }
                     .clipShape(Capsule(style: .continuous))
+                    .overlay(Capsule(style: .continuous).stroke(Color.white.opacity(0.22), lineWidth: 0.5))
+                    .shadow(color: .black.opacity(0.15), radius: 8, y: 4)
                     .padding(.bottom, 20)
             }
         }
@@ -184,17 +200,25 @@ public struct ReplaceRuleManageView: View {
     }
 }
 
+private struct ReplaceRulePreviewInput: Equatable, Sendable {
+    let sample: String
+    let rule: ReplaceRule
+}
+
 private struct ReplaceRuleEditorSheet: View {
     @Environment(\.dismiss) private var dismiss
     @State private var draft: ReplaceRule
     @State private var sampleText = ""
-    let viewModel: ReplaceRuleManageViewModel
+    @State private var previewOutput = ""
     let onSave: (ReplaceRule) -> Void
 
-    init(rule: ReplaceRule, viewModel: ReplaceRuleManageViewModel, onSave: @escaping (ReplaceRule) -> Void) {
+    init(rule: ReplaceRule, onSave: @escaping (ReplaceRule) -> Void) {
         _draft = State(initialValue: rule)
-        self.viewModel = viewModel
         self.onSave = onSave
+    }
+
+    private var previewInput: ReplaceRulePreviewInput {
+        ReplaceRulePreviewInput(sample: sampleText, rule: draft)
     }
 
     var body: some View {
@@ -234,7 +258,7 @@ private struct ReplaceRuleEditorSheet: View {
                 Section("实时效果测试") {
                     TextField("输入示例正文测试替换效果...", text: $sampleText, axis: .vertical)
                     if !sampleText.isEmpty {
-                        Text(viewModel.previewResult(sample: sampleText, rule: draft))
+                        Text(previewOutput)
                             .font(.footnote)
                             .foregroundStyle(.secondary)
                     }
@@ -258,5 +282,20 @@ private struct ReplaceRuleEditorSheet: View {
         }
         .presentationDetents([.medium, .large])
         .presentationBackground(.ultraThinMaterial)
+        .task(id: previewInput) {
+            let currentSample = previewInput.sample
+            let currentRule = previewInput.rule
+            guard !currentSample.isEmpty else {
+                previewOutput = ""
+                return
+            }
+            try? await Task.sleep(nanoseconds: 180_000_000)
+            guard !Task.isCancelled else { return }
+            let evaluated = await Task.detached(priority: .userInitiated) {
+                ReplaceRuleManageViewModel.evaluatePreview(sample: currentSample, rule: currentRule)
+            }.value
+            guard !Task.isCancelled else { return }
+            previewOutput = evaluated
+        }
     }
 }

@@ -15,20 +15,25 @@ extension ReaderTypographyPanel {
     }
 
     private var warmthSliderSection: some View {
-        HStack(spacing: 10) {
+        let warmth = activeConfig.eyeProtectionWarmth
+        return HStack(spacing: 10) {
             Image(systemName: "eye")
                 .font(.caption)
                 .foregroundStyle(.orange)
 
             Slider(
-                value: Binding(
-                    get: { config.eyeProtectionWarmth },
-                    set: { newVal in update { $0.eyeProtectionWarmth = newVal } }),
+                value: throttledAppearanceBinding(
+                    get: { activeConfig.eyeProtectionWarmth },
+                    set: { $0.eyeProtectionWarmth = $1 }),
                 in: 0 ... 0.45,
-                step: 0.05)
+                step: 0.05) { isEditing in
+                    if !isEditing {
+                        commitDraftIfNeeded()
+                    }
+                }
                 .tint(.orange)
 
-            Text(config.eyeProtectionWarmth > 0 ? "暖光\(Int(config.eyeProtectionWarmth * 100))%" : "护眼关")
+            Text(warmth > 0 ? "暖光\(Int(warmth * 100))%" : "护眼关")
                 .font(.caption2.monospacedDigit())
                 .foregroundStyle(.secondary)
                 .frame(width: 46, alignment: .trailing)
@@ -42,15 +47,18 @@ extension ReaderTypographyPanel {
                 .foregroundStyle(.secondary)
 
             Slider(
-                value: Binding(
-                    get: { config.customBrightness },
-                    set: { newVal in
-                        update {
-                            $0.followSystemBrightness = false
-                            $0.customBrightness = newVal
-                        }
+                value: throttledAppearanceBinding(
+                    get: { activeConfig.customBrightness },
+                    set: {
+                        $0.followSystemBrightness = false
+                        $0.customBrightness = $1
                     }),
-                in: 0.05 ... 1.0)
+                in: 0.05 ... 1.0,
+                step: 0.01) { isEditing in
+                    if !isEditing {
+                        commitDraftIfNeeded()
+                    }
+                }
                 .tint(.accentColor)
 
             Image(systemName: "sun.max.fill")
@@ -60,17 +68,18 @@ extension ReaderTypographyPanel {
             Button {
                 update { $0.followSystemBrightness.toggle() }
             } label: {
+                let isFollow = activeConfig.followSystemBrightness
                 Text("系统")
-                    .font(.caption.weight(config.followSystemBrightness ? .semibold : .regular))
+                    .font(.caption.weight(isFollow ? .semibold : .regular))
                     .padding(.horizontal, 10)
                     .padding(.vertical, 5)
                     .background(
                         Capsule(style: .continuous)
                             .fill(
-                                config.followSystemBrightness
+                                isFollow
                                     ? Color.accentColor.opacity(0.18)
                                     : Color.secondary.opacity(0.12)))
-                    .foregroundStyle(config.followSystemBrightness ? Color.accentColor : Color.primary)
+                    .foregroundStyle(isFollow ? Color.accentColor : Color.primary)
             }
             .buttonStyle(.plain)
         }
@@ -187,6 +196,44 @@ extension ReaderTypographyPanel {
                     .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
             }
             .buttonStyle(.plain)
+        }
+    }
+
+    func draftBinding(
+        get getter: @escaping (ReaderConfig) -> Double,
+        set setter: @escaping (inout ReaderConfig, Double) -> Void) -> Binding<Double> {
+        Binding(
+            get: { getter(activeConfig) },
+            set: { newVal in
+                var next = draftConfig ?? config
+                setter(&next, newVal)
+                draftConfig = next
+            })
+    }
+
+    func throttledAppearanceBinding(
+        get getter: @escaping (ReaderConfig) -> Double,
+        set setter: @escaping (inout ReaderConfig, Double) -> Void) -> Binding<Double> {
+        Binding(
+            get: { getter(activeConfig) },
+            set: { newVal in
+                var next = draftConfig ?? config
+                setter(&next, newVal)
+                draftConfig = next
+                let now = Date()
+                if now.timeIntervalSince(lastLiveCommitAt) >= 0.08 {
+                    lastLiveCommitAt = now
+                    onUpdateConfig(next)
+                }
+            })
+    }
+
+    func commitDraftIfNeeded() {
+        guard let pending = draftConfig else { return }
+        draftConfig = nil
+        lastLiveCommitAt = .distantPast
+        if pending != config {
+            onUpdateConfig(pending)
         }
     }
 }

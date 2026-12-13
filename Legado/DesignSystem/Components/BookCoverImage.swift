@@ -2,34 +2,99 @@ import ImageIO
 import SwiftUI
 import UIKit
 
+/// 书籍封面内存与缺失状态缓存管理（供书籍重导入或同步后主动刷新封面缓存）
+public enum BookCoverCache {
+    public static func invalidate(coverUrl: String? = nil) {
+        LocalCoverImageCache.shared.invalidate(coverUrl: coverUrl)
+    }
+}
+
 /// 本地封面降采样内存缓存（避免书架滚动时主线程重复磁盘 I/O 与全尺寸图片解码卡顿）
 private final class LocalCoverImageCache: @unchecked Sendable {
     static let shared = LocalCoverImageCache()
 
+    private static let maxMissingEntries = 256
+    private static let missingTTL: TimeInterval = 60
+
     private let cache: NSCache<NSString, UIImage> = {
         let cache = NSCache<NSString, UIImage>()
-        cache.countLimit = 80
+        cache.countLimit = 200
         cache.totalCostLimit = 40 * 1024 * 1024
         return cache
     }()
 
-    func cachedImage(for url: URL) -> UIImage? {
-        cache.object(forKey: url.absoluteString as NSString)
+    private let missingLock = NSLock()
+    private var missingEntries: [String: Date] = [:]
+
+    func cachedImage(for url: URL, maxPixelSize: CGFloat) -> UIImage? {
+        cache.object(forKey: Self.cacheKey(for: url, maxPixelSize: maxPixelSize))
     }
 
-    func loadImage(for url: URL) -> UIImage? {
-        let key = url.absoluteString as NSString
+    func isKnownMissing(for url: URL) -> Bool {
+        let key = url.absoluteString
+        let now = Date()
+        missingLock.lock()
+        defer { missingLock.unlock() }
+        guard let recordedAt = missingEntries[key] else { return false }
+        if now.timeIntervalSince(recordedAt) >= Self.missingTTL {
+            missingEntries.removeValue(forKey: key)
+            return false
+        }
+        return true
+    }
+
+    func invalidate(coverUrl: String? = nil) {
+        if let raw = coverUrl?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty {
+            let normalized = raw.hasPrefix("/") ? URL(fileURLWithPath: raw).absoluteString : raw
+            missingLock.lock()
+            missingEntries.removeValue(forKey: normalized)
+            missingLock.unlock()
+            for size in [120, 180, 240, 480, 600] {
+                cache.removeObject(forKey: "\(normalized)#\(size)" as NSString)
+            }
+        } else {
+            missingLock.lock()
+            missingEntries.removeAll()
+            missingLock.unlock()
+            cache.removeAllObjects()
+        }
+    }
+
+    func loadImage(for url: URL, maxPixelSize: CGFloat) -> UIImage? {
+        let key = Self.cacheKey(for: url, maxPixelSize: maxPixelSize)
         if let cached = cache.object(forKey: key) {
             return cached
         }
-        let resolvedURL = Self.resolveExistingURL(from: url)
-        guard let resolvedURL,
-              let image = Self.downsample(url: resolvedURL, maxPixelSize: 600) else {
+        if isKnownMissing(for: url) {
+            return nil
+        }
+        guard let resolvedURL = Self.resolveExistingURL(from: url),
+              let image = Self.downsample(url: resolvedURL, maxPixelSize: maxPixelSize) else {
+            recordMissing(url: url)
             return nil
         }
         let cost = Int(image.size.width * image.size.height * image.scale * image.scale * 4)
         cache.setObject(image, forKey: key, cost: cost)
         return image
+    }
+
+    private func recordMissing(url: URL) {
+        let key = url.absoluteString
+        let now = Date()
+        missingLock.lock()
+        defer { missingLock.unlock() }
+        if missingEntries.count >= Self.maxMissingEntries {
+            missingEntries = missingEntries.filter { now.timeIntervalSince($0.value) < Self.missingTTL }
+            if missingEntries.count >= Self.maxMissingEntries,
+               let oldest = missingEntries.min(by: { $0.value < $1.value })?.key {
+                missingEntries.removeValue(forKey: oldest)
+            }
+        }
+        missingEntries[key] = now
+    }
+
+    private static func cacheKey(for url: URL, maxPixelSize: CGFloat) -> NSString {
+        "\(url.absoluteString)#\(Int(maxPixelSize.rounded()))" as NSString
     }
 
     private static func resolveExistingURL(from url: URL) -> URL? {
@@ -69,20 +134,27 @@ private final class LocalCoverImageCache: @unchecked Sendable {
 /// 纯本地书籍封面图片组件（仅读取本地 file:// 缓存，异步后台解码降采样，避免滚动掉帧）
 public struct BookCoverImage<Placeholder: View>: View {
     private let coverUrl: String?
+    private let targetPixelSize: CGFloat
     private let placeholder: () -> Placeholder
     @State private var loadedImage: UIImage?
 
     public init(
         coverUrl: String?,
+        targetPixelSize: CGFloat = 240,
         @ViewBuilder placeholder: @escaping () -> Placeholder) {
         self.coverUrl = coverUrl
+        self.targetPixelSize = targetPixelSize
         self.placeholder = placeholder
+    }
+
+    private var taskIdentifier: String {
+        "\(coverUrl ?? "")#\(Int(targetPixelSize.rounded()))"
     }
 
     public var body: some View {
         let cached: UIImage? = {
             guard let url = Self.localFileURL(from: coverUrl) else { return nil }
-            return LocalCoverImageCache.shared.cachedImage(for: url)
+            return LocalCoverImageCache.shared.cachedImage(for: url, maxPixelSize: targetPixelSize)
         }()
 
         Group {
@@ -94,20 +166,33 @@ public struct BookCoverImage<Placeholder: View>: View {
                 placeholder()
             }
         }
-        .task(id: coverUrl) {
-            loadedImage = nil
+        .task(id: taskIdentifier) {
             guard let url = Self.localFileURL(from: coverUrl) else {
+                if loadedImage != nil {
+                    loadedImage = nil
+                }
                 return
             }
-            if let immediate = LocalCoverImageCache.shared.cachedImage(for: url) {
-                loadedImage = immediate
+            if let immediate = LocalCoverImageCache.shared.cachedImage(for: url, maxPixelSize: targetPixelSize) {
+                if loadedImage != nil, loadedImage !== immediate {
+                    loadedImage = immediate
+                }
                 return
             }
+            if loadedImage != nil {
+                loadedImage = nil
+            }
+            if LocalCoverImageCache.shared.isKnownMissing(for: url) {
+                return
+            }
+            let maxPixelSize = targetPixelSize
             let decoded = await Task.detached(priority: .utility) {
-                LocalCoverImageCache.shared.loadImage(for: url)
+                LocalCoverImageCache.shared.loadImage(for: url, maxPixelSize: maxPixelSize)
             }.value
             guard !Task.isCancelled else { return }
-            loadedImage = decoded
+            if let decoded {
+                loadedImage = decoded
+            }
         }
     }
 
@@ -204,7 +289,7 @@ public struct BookDefaultCoverView: View {
                         .padding(.horizontal, 5)
                         .padding(.vertical, 2)
                         .background(Color.white.opacity(0.16))
-                        .clipShape(Capsule())
+                        .clipShape(Capsule(style: .continuous))
                 }
             }
 

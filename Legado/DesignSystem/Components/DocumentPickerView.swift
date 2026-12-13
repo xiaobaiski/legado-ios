@@ -49,8 +49,17 @@ public struct DocumentPickerView: UIViewControllerRepresentable {
         public func documentPicker(
             _: UIDocumentPickerViewController,
             didPickDocumentsAt urls: [URL]) {
-            let stagedUrls = urls.map { Self.stagePickedFile(from: $0) }
-            onPick(stagedUrls)
+            guard !urls.isEmpty else {
+                onPick([])
+                return
+            }
+            let callback = onPick
+            Task.detached(priority: .userInitiated) {
+                let stagedUrls = urls.map { Self.stagePickedFile(from: $0) }
+                await MainActor.run {
+                    callback(stagedUrls)
+                }
+            }
         }
 
         public func documentPickerWasCancelled(_: UIDocumentPickerViewController) {
@@ -72,9 +81,18 @@ public struct DocumentPickerView: UIViewControllerRepresentable {
 
             do {
                 try fileManager.createDirectory(at: stagingDir, withIntermediateDirectories: true)
+                if sourceUrl.path.contains("-Inbox/") {
+                    do {
+                        try fileManager.moveItem(at: sourceUrl, to: targetUrl)
+                        return targetUrl
+                    } catch {
+                        // 回退为拷贝，避免特殊沙盒权限下移动失败
+                    }
+                }
                 try fileManager.copyItem(at: sourceUrl, to: targetUrl)
                 return targetUrl
             } catch {
+                try? fileManager.removeItem(at: stagingDir)
                 return sourceUrl
             }
         }

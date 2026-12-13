@@ -17,10 +17,10 @@ extension BookDetailView {
         .frame(maxWidth: .infinity, alignment: .leading)
         .padding(16)
         .background(.ultraThinMaterial)
-        .clipShape(RoundedRectangle(cornerRadius: 16))
+        .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
         .overlay(
-            RoundedRectangle(cornerRadius: 16)
-                .stroke(.white.opacity(0.15), lineWidth: 0.5))
+            RoundedRectangle(cornerRadius: 16, style: .continuous)
+                .stroke(glassBorderColor, lineWidth: 0.5))
     }
 
     var tocPreviewCard: some View {
@@ -55,10 +55,10 @@ extension BookDetailView {
             }
             .padding(16)
             .background(.ultraThinMaterial)
-            .clipShape(RoundedRectangle(cornerRadius: 16))
+            .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
             .overlay(
-                RoundedRectangle(cornerRadius: 16)
-                    .stroke(.white.opacity(0.15), lineWidth: 0.5))
+                RoundedRectangle(cornerRadius: 16, style: .continuous)
+                    .stroke(glassBorderColor, lineWidth: 0.5))
         }
         .buttonStyle(.plain)
     }

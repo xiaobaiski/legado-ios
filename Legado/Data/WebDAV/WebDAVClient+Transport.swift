@@ -11,6 +11,7 @@ extension WebDAVClient {
         guard !segments.isEmpty else { return }
 
         for count in 1 ... segments.count {
+            try Task.checkCancellation()
             let partial = Array(segments.prefix(count))
             guard let url = Self.buildUrl(base: config.serverUrl, pathSegments: partial, isDirectory: true) else {
                 throw WebDAVError.badUrl
@@ -23,16 +24,28 @@ extension WebDAVClient {
                 throw WebDAVError.unauthorized
             }
             if code == 403 && count == segments.count {
-                // 部分服务器对已存在目录发 MKCOL 也返回 403，探测不可用时再报错
-                let probe = makeRequest(
-                    url: url,
-                    method: "PROPFIND",
-                    config: config,
-                    headers: ["Depth": "0"])
-                if let (_, probeResp) = try? await performRequest(probe, config: config),
-                   !(200 ... 207).contains(probeResp.statusCode) {
-                    throw WebDAVError.forbidden
-                }
+                try await verifyExistingDirectoryOnForbidden(url: url, config: config)
+            }
+        }
+    }
+
+    private func verifyExistingDirectoryOnForbidden(url: URL, config: WebDAVConfig) async throws {
+        // 部分服务器对已存在目录发 MKCOL 也返回 403，探测不可用时再报错
+        let probe = makeRequest(
+            url: url,
+            method: "PROPFIND",
+            config: config,
+            headers: ["Depth": "0"])
+        do {
+            let (_, probeResp) = try await performRequest(probe, config: config)
+            if !(200 ... 207).contains(probeResp.statusCode) {
+                throw WebDAVError.forbidden
+            }
+        } catch let webError as WebDAVError {
+            throw webError
+        } catch {
+            if Self.isCancellationError(error) || Task.isCancelled {
+                throw CancellationError()
             }
         }
     }
@@ -146,7 +159,7 @@ extension WebDAVClient {
         body: Data? = nil) -> URLRequest {
         var request = URLRequest(url: url)
         request.httpMethod = method
-        request.timeoutInterval = 25
+        request.timeoutInterval = 60
         request.httpBody = body
         for (key, value) in headers {
             request.setValue(value, forHTTPHeaderField: key)
@@ -158,19 +171,50 @@ extension WebDAVClient {
     func performRequest(
         _ request: URLRequest,
         config: WebDAVConfig) async throws -> (Data, HTTPURLResponse) {
+        try Task.checkCancellation()
         let session = customSession ?? WebDAVSessionPool.shared.session(for: config)
+        let maxAttempts = Self.isIdempotentMethod(request.httpMethod) ? 2 : 1
 
-        do {
-            let (data, response) = try await session.data(for: request)
-            guard let httpResponse = response as? HTTPURLResponse else {
-                throw WebDAVError.networkError("未能收到有效 HTTP 响应")
+        for attempt in 1 ... maxAttempts {
+            do {
+                return try await executeSingleRequest(request, session: session)
+            } catch {
+                if Self.isCancellationError(error) || Task.isCancelled {
+                    throw error is URLError ? error : CancellationError()
+                }
+                if attempt < maxAttempts, Self.isTransientRetryableError(error) {
+                    try await Task.sleep(nanoseconds: 250_000_000)
+                    continue
+                }
+                throw (error as? WebDAVError) ?? Self.mapNetworkError(error, url: request.url)
             }
-            return (data, httpResponse)
-        } catch let webError as WebDAVError {
-            throw webError
-        } catch {
-            throw Self.mapNetworkError(error, url: request.url)
         }
+        throw WebDAVError.networkError("请求已终止")
+    }
+
+    private func executeSingleRequest(
+        _ request: URLRequest,
+        session: URLSession) async throws -> (Data, HTTPURLResponse) {
+        let (data, response) = try await session.data(for: request)
+        guard let httpResponse = response as? HTTPURLResponse else {
+            throw WebDAVError.networkError("未能收到有效 HTTP 响应")
+        }
+        return (data, httpResponse)
+    }
+
+    private static func isIdempotentMethod(_ method: String?) -> Bool {
+        switch method?.uppercased() {
+        case "GET", "HEAD", "PROPFIND", "OPTIONS":
+            return true
+
+        default:
+            return false
+        }
+    }
+
+    private static func isTransientRetryableError(_ error: Error) -> Bool {
+        guard let urlError = error as? URLError else { return false }
+        return urlError.code == .timedOut || urlError.code == .networkConnectionLost
     }
 
     static func applyBasicAuth(to request: inout URLRequest, config: WebDAVConfig) {
@@ -181,7 +225,7 @@ extension WebDAVClient {
                 request.setValue("Basic \(base64)", forHTTPHeaderField: "Authorization")
             }
         }
-        request.setValue("Legado-iOS/1.4.2", forHTTPHeaderField: "User-Agent")
+        request.setValue("Legado-iOS/1.4.3", forHTTPHeaderField: "User-Agent")
     }
 
     static func mapNetworkError(_ error: Error, url: URL?) -> WebDAVError {

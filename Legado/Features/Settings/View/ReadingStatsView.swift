@@ -1,49 +1,51 @@
 import SwiftUI
 
-/// 阅读统计与阅读时长记录页面（对标 Legado「阅读记录」）
+/// 阅读统计与阅读时长记录页面（对标 Legado「阅读记录」，遵循 MVI 单向数据流）
 public struct ReadingStatsView: View {
-    @State private var records: [ReadRecord] = []
-    @State private var todaySeconds: TimeInterval = 0
-    @State private var totalSeconds: TimeInterval = 0
+    @StateObject private var viewModel: ReadingStatsViewModel
     @State private var isShowingClearAlert = false
+    @State private var hapticTrigger = false
 
-    public init() {}
+    public init(viewModel: @autoclosure @escaping () -> ReadingStatsViewModel = ReadingStatsViewModel()) {
+        _viewModel = StateObject(wrappedValue: viewModel())
+    }
 
     public var body: some View {
-        List {
-            summarySection
-
-            if records.isEmpty {
-                Section {
+        Group {
+            if viewModel.state.records.isEmpty && !viewModel.state.isLoading {
+                VStack(spacing: 16) {
+                    summaryCardsRow
+                        .padding(.horizontal, 16)
+                        .padding(.top, 12)
                     ContentUnavailableView(
                         "暂无阅读记录",
                         systemImage: "chart.bar.xaxis",
                         description: Text("打开书架中的书籍开始阅读后，这里会自动累计每日与单本书阅读时长"))
+                        .frame(maxHeight: .infinity)
                 }
             } else {
-                Section("书籍阅读时长排行") {
-                    ForEach(records) { record in
-                        HStack(spacing: 12) {
-                            VStack(alignment: .leading, spacing: 4) {
-                                Text(record.bookName)
-                                    .font(.subheadline.weight(.semibold))
-                                    .lineLimit(1)
-                                Text(record.bookAuthor.isEmpty ? "本地导入" : record.bookAuthor)
-                                    .font(.caption)
-                                    .foregroundStyle(.secondary)
-                                    .lineLimit(1)
+                List {
+                    Section {
+                        summaryCardsRow
+                            .listRowInsets(EdgeInsets(top: 10, leading: 12, bottom: 10, trailing: 12))
+                            .listRowBackground(Color.clear)
+                    }
+
+                    if viewModel.state.isLoading && viewModel.state.records.isEmpty {
+                        Section {
+                            HStack {
+                                Spacer()
+                                ProgressView("正在加载阅读统计...")
+                                Spacer()
                             }
-                            Spacer()
-                            VStack(alignment: .trailing, spacing: 3) {
-                                Text(ReadRecordStore.formatDuration(record.readTimeSeconds))
-                                    .font(.subheadline.weight(.medium).monospacedDigit())
-                                    .foregroundStyle(Color.accentColor)
-                                Text(record.lastReadDate, style: .relative)
-                                    .font(.caption2)
-                                    .foregroundStyle(.secondary)
+                            .listRowBackground(Color.clear)
+                        }
+                    } else {
+                        Section("书籍阅读时长排行") {
+                            ForEach(viewModel.state.records) { record in
+                                recordRow(record)
                             }
                         }
-                        .padding(.vertical, 2)
                     }
                 }
             }
@@ -51,7 +53,7 @@ public struct ReadingStatsView: View {
         .navigationTitle("阅读统计")
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
-            if !records.isEmpty {
+            if !viewModel.state.records.isEmpty {
                 ToolbarItem(placement: .topBarTrailing) {
                     Button(role: .destructive) {
                         isShowingClearAlert = true
@@ -61,41 +63,69 @@ public struct ReadingStatsView: View {
                 }
             }
         }
-        .onAppear(perform: reload)
+        .onAppear {
+            viewModel.send(.onAppear)
+        }
+        .sensoryFeedback(.impact(weight: .light), trigger: hapticTrigger)
+        .onReceive(viewModel.effectPublisher) { effect in
+            if case .hapticFeedback = effect, ReaderConfigStore.isHapticEnabled {
+                hapticTrigger.toggle()
+            }
+        }
         .alert("清空阅读统计", isPresented: $isShowingClearAlert) {
             Button("取消", role: .cancel) {}
             Button("清空", role: .destructive) {
-                ReadRecordStore.shared.clearAll()
-                reload()
+                viewModel.send(.clearAll)
             }
         } message: {
             Text("确定清空所有今日与历史阅读时长记录吗？不会影响书架中的书籍和阅读进度。")
         }
     }
 
-    private var summarySection: some View {
-        Section {
-            HStack(spacing: 12) {
-                statCard(
-                    title: "今日阅读",
-                    value: ReadRecordStore.formatDuration(todaySeconds),
-                    icon: "sun.max.fill",
-                    tint: .orange)
-
-                statCard(
-                    title: "累计时长",
-                    value: ReadRecordStore.formatDuration(totalSeconds),
-                    icon: "clock.fill",
-                    tint: .blue)
-
-                statCard(
-                    title: "读过书籍",
-                    value: "\(records.count) 本",
-                    icon: "books.vertical.fill",
-                    tint: .purple)
+    private func recordRow(_ record: ReadRecord) -> some View {
+        let durationText = viewModel.state.formattedRecordDurations[record.id] ?? "0 分钟"
+        return HStack(spacing: 12) {
+            VStack(alignment: .leading, spacing: 4) {
+                Text(record.bookName)
+                    .font(.subheadline.weight(.semibold))
+                    .lineLimit(1)
+                Text(record.bookAuthor.isEmpty ? "本地导入" : record.bookAuthor)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
             }
-            .listRowInsets(EdgeInsets(top: 10, leading: 12, bottom: 10, trailing: 12))
-            .listRowBackground(Color.clear)
+            Spacer()
+            VStack(alignment: .trailing, spacing: 3) {
+                Text(durationText)
+                    .font(.subheadline.weight(.medium).monospacedDigit())
+                    .foregroundStyle(Color.accentColor)
+                Text(record.lastReadDate, style: .relative)
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+            }
+        }
+        .padding(.vertical, 2)
+    }
+
+    private var summaryCardsRow: some View {
+        HStack(spacing: 12) {
+            statCard(
+                title: "今日阅读",
+                value: viewModel.state.formattedTodayDuration,
+                icon: "sun.max.fill",
+                tint: .orange)
+
+            statCard(
+                title: "累计时长",
+                value: viewModel.state.formattedTotalDuration,
+                icon: "clock.fill",
+                tint: .blue)
+
+            statCard(
+                title: "读过书籍",
+                value: "\(viewModel.state.records.count) 本",
+                icon: "books.vertical.fill",
+                tint: .purple)
         }
     }
 
@@ -119,12 +149,5 @@ public struct ReadingStatsView: View {
         .overlay(
             RoundedRectangle(cornerRadius: 14, style: .continuous)
                 .stroke(Color.primary.opacity(0.08), lineWidth: 0.5))
-    }
-
-    private func reload() {
-        let store = ReadRecordStore.shared
-        records = store.allRecordsSorted()
-        todaySeconds = store.todayReadSeconds()
-        totalSeconds = store.totalReadSeconds()
     }
 }

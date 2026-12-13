@@ -426,4 +426,65 @@ struct ReaderEngineTests {
         _ = manager.listImportedFonts()
         #expect(manager.hasScannedStoredFonts)
     }
+
+    @Test("Test CharsetDetector Meta UTF8 Recovery and Preconverted Title")
+    func charsetDetectorMetaUtf8AndPreconvertedTitle() {
+        let gbkEncoding = CharsetDetector.gbkEncoding
+        let html = "<html><head><meta charset=\"gbk\"></head><body>第一章 宿命之始</body></html>"
+        if let gbkData = html.data(using: gbkEncoding) {
+            let decoded = CharsetDetector.decode(data: gbkData)
+            #expect(decoded.contains("第一章 宿命之始"))
+        }
+
+        let utf8WithBom = Data([0xEF, 0xBB, 0xBF]) + Data("夜幕降临，微凉晚风。".utf8)
+        #expect(CharsetDetector.decode(data: utf8WithBom) == "夜幕降临，微凉晚风。")
+
+        // 大量合法 UTF-8 中混入少量损坏字节时仍优先按 UTF-8 容错解码
+        let validPrefix = Data(String(repeating: "繁星点亮长夜的微光，", count: 8).utf8)
+        let corruptedUtf8 = validPrefix + Data([0xFF, 0xFE]) + Data("继续前行。".utf8)
+        let recovered = CharsetDetector.decode(data: corruptedUtf8)
+        #expect(recovered.contains("繁星点亮长夜的微光"))
+        #expect(recovered.contains("继续前行"))
+
+        var tradConfig = ReaderConfig.defaultConfig
+        tradConfig.chineseConversion = .toTraditional
+        let built = TextLayoutEngine.shared.buildPaginatedFullText(
+            chapterTitle: "第1章 发现与图书阅读",
+            content: "图书馆里非常安静。",
+            config: tradConfig)
+        #expect(built.displayTitle != "第1章 发现与图书阅读")
+        #expect(built.fullText.hasPrefix(built.displayTitle))
+    }
+
+    @Test("Test Long BookUrl SHA256 Cache Key and In-Memory Index Invalidation")
+    func longBookUrlCacheKeyAndIndexInvalidation() async throws {
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("TestLongCacheKey_\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let shortUrl = "local://short-book-id"
+        #expect(BookCacheRepositoryImpl.deterministicKey(for: shortUrl)
+            == BookCacheRepositoryImpl.legacyHexKey(for: shortUrl))
+
+        let longLocalUrl = "local://" + String(repeating: "超长中文书名测试路径片段_", count: 14)
+        let longKey = BookCacheRepositoryImpl.deterministicKey(for: longLocalUrl)
+        #expect(longKey.hasPrefix("local_"))
+        #expect(longKey.utf8.count <= 200)
+
+        let cacheRepo = BookCacheRepositoryImpl(baseDirectory: tempDir)
+        let contentUseCase = GetChapterContentUseCase(cacheRepository: cacheRepo)
+        let chapter0 = Chapter(url: "\(longLocalUrl)/0", title: "第一章", bookUrl: longLocalUrl, index: 0)
+
+        try cacheRepo.saveChapterContent(bookUrl: longLocalUrl, index: 0, content: "旧章节正文")
+        #expect(cacheRepo.getCachedChapterIndices(bookUrl: longLocalUrl) == Set([0]))
+        let firstRead = try await contentUseCase.execute(chapter: chapter0, origin: "local")
+        #expect(firstRead == "旧章节正文")
+
+        try cacheRepo.saveChapterContent(bookUrl: longLocalUrl, index: 0, content: "新章节正文")
+        let secondRead = try await contentUseCase.execute(chapter: chapter0, origin: "local")
+        #expect(secondRead == "新章节正文")
+
+        try cacheRepo.clearBookCache(bookUrl: longLocalUrl)
+        #expect(cacheRepo.getCachedChapterIndices(bookUrl: longLocalUrl).isEmpty)
+    }
 }

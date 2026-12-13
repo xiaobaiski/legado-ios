@@ -322,6 +322,23 @@ public struct ReaderConfig: Equatable, Codable, Sendable {
     public init(from decoder: Decoder) throws {
         let box = try decoder.container(keyedBy: CodingKeys.self)
         let def = ReaderConfig.defaultConfig
+        self.init()
+        try decodeTypographyFields(from: box, defaults: def)
+        try decodeThemeAndMarginFields(from: box, defaults: def)
+        try decodeBehaviorFields(from: box, defaults: def)
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var box = encoder.container(keyedBy: CodingKeys.self)
+        try encodeTypographyAndThemeFields(into: &box)
+        try encodeMarginAndBehaviorFields(into: &box)
+    }
+}
+
+private extension ReaderConfig {
+    mutating func decodeTypographyFields(
+        from box: KeyedDecodingContainer<CodingKeys>,
+        defaults def: ReaderConfig) throws {
         fontSize = try box.decodeIfPresent(CGFloat.self, forKey: .fontSize) ?? def.fontSize
         lineSpacing = try box.decodeIfPresent(CGFloat.self, forKey: .lineSpacing) ?? def.lineSpacing
         paragraphSpacing = try box.decodeIfPresent(CGFloat.self, forKey: .paragraphSpacing) ?? def.paragraphSpacing
@@ -334,17 +351,38 @@ public struct ReaderConfig: Equatable, Codable, Sendable {
         fontFamily = try box.decodeIfPresent(ReaderFontFamily.self, forKey: .fontFamily) ?? def.fontFamily
         customFontName = try box.decodeIfPresent(String.self, forKey: .customFontName)
         customFontDisplayName = try box.decodeIfPresent(String.self, forKey: .customFontDisplayName)
+        chineseConversion = try box.decodeIfPresent(ChineseConversionMode.self, forKey: .chineseConversion)
+            ?? def.chineseConversion
+        titleStyle = try box.decodeIfPresent(ChapterTitleStyleConfig.self, forKey: .titleStyle) ?? .default
+    }
+
+    mutating func decodeThemeAndMarginFields(
+        from box: KeyedDecodingContainer<CodingKeys>,
+        defaults def: ReaderConfig) throws {
         theme = try box.decodeIfPresent(ReaderTheme.self, forKey: .theme) ?? def.theme
         customBackgroundHex = try box.decodeIfPresent(String.self, forKey: .customBackgroundHex)
             ?? def.customBackgroundHex
         customTextHex = try box.decodeIfPresent(String.self, forKey: .customTextHex) ?? def.customTextHex
         eyeProtectionWarmth = try box.decodeIfPresent(Double.self, forKey: .eyeProtectionWarmth) ?? 0.0
-        pageTurnMode = try box.decodeIfPresent(PageTurnMode.self, forKey: .pageTurnMode) ?? def.pageTurnMode
+        lastLightTheme = try box.decodeIfPresent(ReaderTheme.self, forKey: .lastLightTheme) ?? def.lastLightTheme
+        lastDarkTheme = try box.decodeIfPresent(ReaderTheme.self, forKey: .lastDarkTheme) ?? def.lastDarkTheme
         let legacyH = try box.decodeIfPresent(CGFloat.self, forKey: .horizontalMargin)
         leftMargin = try box.decodeIfPresent(CGFloat.self, forKey: .leftMargin) ?? legacyH ?? def.leftMargin
         rightMargin = try box.decodeIfPresent(CGFloat.self, forKey: .rightMargin) ?? legacyH ?? def.rightMargin
         topMargin = try box.decodeIfPresent(CGFloat.self, forKey: .topMargin) ?? def.topMargin
         bottomMargin = try box.decodeIfPresent(CGFloat.self, forKey: .bottomMargin) ?? def.bottomMargin
+        showHeader = try box.decodeIfPresent(Bool.self, forKey: .showHeader) ?? def.showHeader
+        showFooter = try box.decodeIfPresent(Bool.self, forKey: .showFooter) ?? def.showFooter
+        showHeaderDivider = try box.decodeIfPresent(Bool.self, forKey: .showHeaderDivider) ?? def.showHeaderDivider
+        showFooterDivider = try box.decodeIfPresent(Bool.self, forKey: .showFooterDivider) ?? def.showFooterDivider
+        showStatusBar = try box.decodeIfPresent(Bool.self, forKey: .showStatusBar) ?? def.showStatusBar
+        tipConfig = try box.decodeIfPresent(HeaderFooterTipConfig.self, forKey: .tipConfig) ?? .default
+    }
+
+    mutating func decodeBehaviorFields(
+        from box: KeyedDecodingContainer<CodingKeys>,
+        defaults def: ReaderConfig) throws {
+        pageTurnMode = try box.decodeIfPresent(PageTurnMode.self, forKey: .pageTurnMode) ?? def.pageTurnMode
         isHapticEnabled = try box.decodeIfPresent(Bool.self, forKey: .isHapticEnabled) ?? def.isHapticEnabled
         keepScreenOn = try box.decodeIfPresent(Bool.self, forKey: .keepScreenOn) ?? def.keepScreenOn
         keepScreenOnDuration = try box.decodeIfPresent(KeepScreenOnDuration.self, forKey: .keepScreenOnDuration)
@@ -352,13 +390,6 @@ public struct ReaderConfig: Equatable, Codable, Sendable {
         followSystemBrightness = try box.decodeIfPresent(Bool.self, forKey: .followSystemBrightness)
             ?? def.followSystemBrightness
         customBrightness = try box.decodeIfPresent(Double.self, forKey: .customBrightness) ?? def.customBrightness
-        showHeader = try box.decodeIfPresent(Bool.self, forKey: .showHeader) ?? def.showHeader
-        showFooter = try box.decodeIfPresent(Bool.self, forKey: .showFooter) ?? def.showFooter
-        showHeaderDivider = try box.decodeIfPresent(Bool.self, forKey: .showHeaderDivider) ?? def.showHeaderDivider
-        showFooterDivider = try box.decodeIfPresent(Bool.self, forKey: .showFooterDivider) ?? def.showFooterDivider
-        showStatusBar = try box.decodeIfPresent(Bool.self, forKey: .showStatusBar) ?? def.showStatusBar
-        titleStyle = try box.decodeIfPresent(ChapterTitleStyleConfig.self, forKey: .titleStyle) ?? .default
-        tipConfig = try box.decodeIfPresent(HeaderFooterTipConfig.self, forKey: .tipConfig) ?? .default
         progressBarBehavior = try box.decodeIfPresent(ProgressBarBehavior.self, forKey: .progressBarBehavior)
             ?? .chapter
         tapToTurnPage = try box.decodeIfPresent(Bool.self, forKey: .tapToTurnPage) ?? def.tapToTurnPage
@@ -368,20 +399,15 @@ public struct ReaderConfig: Equatable, Codable, Sendable {
         autoPageIntervalSeconds = try box.decodeIfPresent(Double.self, forKey: .autoPageIntervalSeconds)
             ?? def.autoPageIntervalSeconds
         autoScrollSpeed = try box.decodeIfPresent(Double.self, forKey: .autoScrollSpeed) ?? def.autoScrollSpeed
-        chineseConversion = try box.decodeIfPresent(ChineseConversionMode.self, forKey: .chineseConversion)
-            ?? def.chineseConversion
         enableIPadDualPage = try box.decodeIfPresent(Bool.self, forKey: .enableIPadDualPage) ?? def.enableIPadDualPage
         enableReplaceRule = try box.decodeIfPresent(Bool.self, forKey: .enableReplaceRule) ?? def.enableReplaceRule
         removeSameTitle = try box.decodeIfPresent(Bool.self, forKey: .removeSameTitle) ?? def.removeSameTitle
         reSegment = try box.decodeIfPresent(Bool.self, forKey: .reSegment) ?? def.reSegment
-        lastLightTheme = try box.decodeIfPresent(ReaderTheme.self, forKey: .lastLightTheme) ?? def.lastLightTheme
-        lastDarkTheme = try box.decodeIfPresent(ReaderTheme.self, forKey: .lastDarkTheme) ?? def.lastDarkTheme
         tapZoneConfig = try box.decodeIfPresent(TapZoneConfig.self, forKey: .tapZoneConfig)
             ?? (leftHandMode ? .leftHanded : .standard)
     }
 
-    public func encode(to encoder: Encoder) throws {
-        var box = encoder.container(keyedBy: CodingKeys.self)
+    func encodeTypographyAndThemeFields(into box: inout KeyedEncodingContainer<CodingKeys>) throws {
         try box.encode(fontSize, forKey: .fontSize)
         try box.encode(lineSpacing, forKey: .lineSpacing)
         try box.encode(paragraphSpacing, forKey: .paragraphSpacing)
@@ -397,23 +423,29 @@ public struct ReaderConfig: Equatable, Codable, Sendable {
         try box.encode(customBackgroundHex, forKey: .customBackgroundHex)
         try box.encode(customTextHex, forKey: .customTextHex)
         try box.encode(eyeProtectionWarmth, forKey: .eyeProtectionWarmth)
+        try box.encode(lastLightTheme, forKey: .lastLightTheme)
+        try box.encode(lastDarkTheme, forKey: .lastDarkTheme)
+        try box.encode(chineseConversion, forKey: .chineseConversion)
+        try box.encode(titleStyle, forKey: .titleStyle)
+    }
+
+    func encodeMarginAndBehaviorFields(into box: inout KeyedEncodingContainer<CodingKeys>) throws {
         try box.encode(pageTurnMode, forKey: .pageTurnMode)
         try box.encode(leftMargin, forKey: .leftMargin)
         try box.encode(rightMargin, forKey: .rightMargin)
         try box.encode(topMargin, forKey: .topMargin)
         try box.encode(bottomMargin, forKey: .bottomMargin)
-        try box.encode(isHapticEnabled, forKey: .isHapticEnabled)
-        try box.encode(keepScreenOn, forKey: .keepScreenOn)
-        try box.encode(keepScreenOnDuration, forKey: .keepScreenOnDuration)
-        try box.encode(followSystemBrightness, forKey: .followSystemBrightness)
-        try box.encode(customBrightness, forKey: .customBrightness)
         try box.encode(showHeader, forKey: .showHeader)
         try box.encode(showFooter, forKey: .showFooter)
         try box.encode(showHeaderDivider, forKey: .showHeaderDivider)
         try box.encode(showFooterDivider, forKey: .showFooterDivider)
         try box.encode(showStatusBar, forKey: .showStatusBar)
-        try box.encode(titleStyle, forKey: .titleStyle)
         try box.encode(tipConfig, forKey: .tipConfig)
+        try box.encode(isHapticEnabled, forKey: .isHapticEnabled)
+        try box.encode(keepScreenOn, forKey: .keepScreenOn)
+        try box.encode(keepScreenOnDuration, forKey: .keepScreenOnDuration)
+        try box.encode(followSystemBrightness, forKey: .followSystemBrightness)
+        try box.encode(customBrightness, forKey: .customBrightness)
         try box.encode(progressBarBehavior, forKey: .progressBarBehavior)
         try box.encode(tapToTurnPage, forKey: .tapToTurnPage)
         try box.encode(leftHandMode, forKey: .leftHandMode)
@@ -421,13 +453,10 @@ public struct ReaderConfig: Equatable, Codable, Sendable {
         try box.encode(autoPageMode, forKey: .autoPageMode)
         try box.encode(autoPageIntervalSeconds, forKey: .autoPageIntervalSeconds)
         try box.encode(autoScrollSpeed, forKey: .autoScrollSpeed)
-        try box.encode(chineseConversion, forKey: .chineseConversion)
         try box.encode(enableIPadDualPage, forKey: .enableIPadDualPage)
         try box.encode(enableReplaceRule, forKey: .enableReplaceRule)
         try box.encode(removeSameTitle, forKey: .removeSameTitle)
         try box.encode(reSegment, forKey: .reSegment)
-        try box.encode(lastLightTheme, forKey: .lastLightTheme)
-        try box.encode(lastDarkTheme, forKey: .lastDarkTheme)
         try box.encode(tapZoneConfig, forKey: .tapZoneConfig)
     }
 }

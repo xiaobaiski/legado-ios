@@ -2,10 +2,13 @@ import SwiftUI
 
 /// 书架列表行项视图 (iOS 原生液态玻璃质感)
 public struct BookshelfBookRowView: View {
+    @Environment(\.colorScheme) private var colorScheme
+
     public let book: Book
     public let isBatchMode: Bool
     public let isSelected: Bool
     public let allGroups: [String]
+    public let customGroups: [String]?
     public let onTap: () -> Void
     public let onShowDetail: () -> Void
     public let onEditMetadata: () -> Void
@@ -17,6 +20,7 @@ public struct BookshelfBookRowView: View {
         isBatchMode: Bool,
         isSelected: Bool,
         allGroups: [String],
+        customGroups: [String]? = nil,
         onTap: @escaping () -> Void,
         onShowDetail: @escaping () -> Void,
         onEditMetadata: @escaping () -> Void = {},
@@ -26,11 +30,23 @@ public struct BookshelfBookRowView: View {
         self.isBatchMode = isBatchMode
         self.isSelected = isSelected
         self.allGroups = allGroups
+        self.customGroups = customGroups
         self.onTap = onTap
         self.onShowDetail = onShowDetail
         self.onEditMetadata = onEditMetadata
         self.onRemove = onRemove
         self.onMoveGroup = onMoveGroup
+    }
+
+    private var groupOptions: [String] {
+        customGroups ?? allGroups.filter { !["全部", "在读", "未读", "完结"].contains($0) }
+    }
+
+    private var borderStrokeColor: Color {
+        if isSelected {
+            return Color.accentColor
+        }
+        return colorScheme == .dark ? Color.white.opacity(0.15) : Color.primary.opacity(0.10)
     }
 
     public var body: some View {
@@ -53,10 +69,7 @@ public struct BookshelfBookRowView: View {
             .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
             .overlay(
                 RoundedRectangle(cornerRadius: 14, style: .continuous)
-                    .stroke(
-                        isSelected ? Color.accentColor : Color.white.opacity(0.18),
-                        lineWidth: isSelected ? 1.5 : 0.5))
-            .shadow(color: AppTheme.Shadow.glass, radius: 8, x: 0, y: 3)
+                    .stroke(borderStrokeColor, lineWidth: isSelected ? 1.5 : 0.5))
         }
         .buttonStyle(.plain)
         .contextMenu {
@@ -73,7 +86,7 @@ public struct BookshelfBookRowView: View {
                     Button("移出分组") {
                         onMoveGroup(nil)
                     }
-                    ForEach(allGroups.filter { !["全部", "在读", "未读", "完结"].contains($0) }, id: \.self) { grp in
+                    ForEach(groupOptions, id: \.self) { grp in
                         Button(grp) {
                             onMoveGroup(grp)
                         }
@@ -97,7 +110,7 @@ public struct BookshelfBookRowView: View {
     }
 
     private var coverImage: some View {
-        BookCoverImage(coverUrl: book.coverUrl) {
+        BookCoverImage(coverUrl: book.coverUrl, targetPixelSize: 180) {
             placeholderCover
         }
     }
@@ -129,7 +142,7 @@ public struct BookshelfBookRowView: View {
                     .padding(.horizontal, 8)
                     .padding(.vertical, 3)
                     .background(Color.secondary.opacity(0.12))
-                    .clipShape(Capsule())
+                    .clipShape(Capsule(style: .continuous))
             }
 
             Text(book.author)

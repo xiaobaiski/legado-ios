@@ -50,6 +50,7 @@ public struct ReaderSettingsSheet: View {
                 displaySection
                 resetSection
             }
+            .scrollContentBackground(.hidden)
             .navigationTitle("更多阅读设置")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
@@ -63,6 +64,7 @@ public struct ReaderSettingsSheet: View {
         }
         .preferredColorScheme(config.isEffectiveDark ? .dark : .light)
         .presentationDetents([.medium, .large])
+        .presentationBackground(.ultraThinMaterial)
     }
 }
 

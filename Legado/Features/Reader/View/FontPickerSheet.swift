@@ -5,6 +5,7 @@ public struct FontPickerSheet: View {
     @Environment(\.dismiss) private var dismiss
     @State private var searchText = ""
     @State private var systemFonts: [SystemFontOption] = []
+    @State private var isLoadingSystemFonts = false
     @State private var isDocumentPickerPresented = false
 
     let selectedPostScriptName: String?
@@ -55,6 +56,7 @@ public struct FontPickerSheet: View {
                 importedSection
                 deviceFontsSection
             }
+            .scrollContentBackground(.hidden)
             .navigationTitle("选择阅读字体")
             .navigationBarTitleDisplayMode(.inline)
             .searchable(text: $searchText, prompt: "搜索设备已安装或导入字体...")
@@ -73,10 +75,14 @@ public struct FontPickerSheet: View {
                     .font(.body.weight(.semibold))
                 }
             }
-            .onAppear {
-                if systemFonts.isEmpty {
-                    systemFonts = LocalFontManager.shared.listAvailableSystemFonts()
-                }
+            .task {
+                guard systemFonts.isEmpty, !isLoadingSystemFonts else { return }
+                isLoadingSystemFonts = true
+                let loaded = await Task.detached(priority: .userInitiated) {
+                    LocalFontManager.shared.listAvailableSystemFonts()
+                }.value
+                systemFonts = loaded
+                isLoadingSystemFonts = false
             }
             .sheet(isPresented: $isDocumentPickerPresented) {
                 DocumentPickerView(
@@ -95,6 +101,7 @@ public struct FontPickerSheet: View {
             }
         }
         .presentationDetents([.medium, .large])
+        .presentationBackground(.ultraThinMaterial)
     }
 
     private func triggerFontImporter() {
@@ -133,7 +140,7 @@ public struct FontPickerSheet: View {
     private var importedSection: some View {
         Section {
             Button {
-                onOpenFontImporter()
+                triggerFontImporter()
             } label: {
                 Label("导入本地字体文件 (TTF / OTF / TTC)", systemImage: "doc.badge.plus")
             }
@@ -179,6 +186,14 @@ public struct FontPickerSheet: View {
 
     private var deviceFontsSection: some View {
         Section {
+            if isLoadingSystemFonts && systemFonts.isEmpty {
+                HStack(spacing: 10) {
+                    ProgressView()
+                    Text("正在扫描本机字体...")
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                }
+            }
             ForEach(filteredSystemFonts) { font in
                 let isSelected = selectedPostScriptName == font.postScriptName
                 Button {

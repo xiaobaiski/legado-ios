@@ -16,6 +16,7 @@ public final class ZipArchiveReader: Sendable {
 
     private let data: Data
     private let entriesMap: [String: Entry]
+    private let lowercasedEntriesMap: [String: Entry]
     public let entries: [Entry]
 
     public init(data: Data) throws {
@@ -23,10 +24,18 @@ public final class ZipArchiveReader: Sendable {
         let parsed = try Self.parseCentralDirectory(from: data)
         self.entries = parsed
         var map: [String: Entry] = [:]
+        var lowerMap: [String: Entry] = [:]
+        map.reserveCapacity(parsed.count)
+        lowerMap.reserveCapacity(parsed.count)
         for entry in parsed {
             map[entry.path] = entry
+            let lower = entry.path.lowercased()
+            if lowerMap[lower] == nil {
+                lowerMap[lower] = entry
+            }
         }
         self.entriesMap = map
+        self.lowercasedEntriesMap = lowerMap
     }
 
     /// 按路径读取归档内文件原始字节（自动忽略前导 `/`、统一 `/` 分隔符并拦截路径穿越）
@@ -34,8 +43,7 @@ public final class ZipArchiveReader: Sendable {
         let unified = rawPath.replacingOccurrences(of: "\\", with: "/")
         let normalized = unified.hasPrefix("/") ? String(unified.dropFirst()) : unified
         guard Self.isSafeArchivePath(normalized) else { return nil }
-        let entry = entriesMap[normalized]
-            ?? entries.first(where: { $0.path.caseInsensitiveCompare(normalized) == .orderedSame })
+        let entry = entriesMap[normalized] ?? lowercasedEntriesMap[normalized.lowercased()]
         guard let entry else { return nil }
         return extract(entry: entry)
     }
@@ -67,13 +75,13 @@ public final class ZipArchiveReader: Sendable {
             return nil
         }
 
-        let slice = data.subdata(in: dataStart ..< (dataStart + compressedLength))
+        let sliceRange = (data.startIndex + dataStart) ..< (data.startIndex + dataStart + compressedLength)
         switch entry.compressionMethod {
         case 0:
-            return slice
+            return data.subdata(in: dataStart ..< (dataStart + compressedLength))
 
         case 8:
-            return Self.inflateRawDeflate(slice, expectedSize: Int(entry.uncompressedSize))
+            return Self.inflateRawDeflate(data[sliceRange], expectedSize: Int(entry.uncompressedSize))
 
         default:
             return nil
@@ -85,7 +93,7 @@ public final class ZipArchiveReader: Sendable {
             return Data()
         }
         guard expectedSize >= 0, expectedSize <= maxEntryUncompressedBytes else { return nil }
-        var capacity = min(max(expectedSize, compressed.count * 4, 4096), maxEntryUncompressedBytes)
+        var capacity = min(max(expectedSize + 1, compressed.count * 4, 4096), maxEntryUncompressedBytes)
         for _ in 0 ..< 8 {
             var destination = Data(count: capacity)
             let decodedSize = destination.withUnsafeMutableBytes { dstPtr in
@@ -107,7 +115,7 @@ public final class ZipArchiveReader: Sendable {
             if decodedSize == 0 {
                 return nil
             }
-            if decodedSize < capacity || (expectedSize > 0 && decodedSize == expectedSize) {
+            if decodedSize < capacity {
                 destination.count = decodedSize
                 return destination
             }

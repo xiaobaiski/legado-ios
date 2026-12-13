@@ -2,10 +2,13 @@ import SwiftUI
 
 /// 书架宫格封面卡片视图 (iOS 原生液态玻璃质感)
 public struct BookshelfBookCardView: View {
+    @Environment(\.colorScheme) private var colorScheme
+
     public let book: Book
     public let isBatchMode: Bool
     public let isSelected: Bool
     public let allGroups: [String]
+    public let customGroups: [String]?
     public let onTap: () -> Void
     public let onShowDetail: () -> Void
     public let onEditMetadata: () -> Void
@@ -17,6 +20,7 @@ public struct BookshelfBookCardView: View {
         isBatchMode: Bool,
         isSelected: Bool,
         allGroups: [String],
+        customGroups: [String]? = nil,
         onTap: @escaping () -> Void,
         onShowDetail: @escaping () -> Void,
         onEditMetadata: @escaping () -> Void = {},
@@ -26,11 +30,23 @@ public struct BookshelfBookCardView: View {
         self.isBatchMode = isBatchMode
         self.isSelected = isSelected
         self.allGroups = allGroups
+        self.customGroups = customGroups
         self.onTap = onTap
         self.onShowDetail = onShowDetail
         self.onEditMetadata = onEditMetadata
         self.onRemove = onRemove
         self.onMoveGroup = onMoveGroup
+    }
+
+    private var groupOptions: [String] {
+        customGroups ?? allGroups.filter { !["全部", "在读", "未读", "完结"].contains($0) }
+    }
+
+    private var borderStrokeColor: Color {
+        if isSelected {
+            return Color.accentColor
+        }
+        return colorScheme == .dark ? Color.white.opacity(0.15) : Color.primary.opacity(0.10)
     }
 
     public var body: some View {
@@ -44,10 +60,7 @@ public struct BookshelfBookCardView: View {
             .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
             .overlay(
                 RoundedRectangle(cornerRadius: 14, style: .continuous)
-                    .stroke(
-                        isSelected ? Color.accentColor : Color.white.opacity(0.18),
-                        lineWidth: isSelected ? 2 : 0.5))
-            .shadow(color: AppTheme.Shadow.glass, radius: 8, x: 0, y: 4)
+                    .stroke(borderStrokeColor, lineWidth: isSelected ? 2 : 0.5))
         }
         .buttonStyle(.plain)
         .contextMenu {
@@ -64,7 +77,7 @@ public struct BookshelfBookCardView: View {
                     Button("移出分组") {
                         onMoveGroup(nil)
                     }
-                    ForEach(allGroups.filter { !["全部", "在读", "未读", "完结"].contains($0) }, id: \.self) { grp in
+                    ForEach(groupOptions, id: \.self) { grp in
                         Button(grp) {
                             onMoveGroup(grp)
                         }
@@ -94,7 +107,7 @@ public struct BookshelfBookCardView: View {
             if isBatchMode {
                 ZStack {
                     Circle()
-                        .fill(isSelected ? Color.accentColor : Color.black.opacity(0.35))
+                        .fill(isSelected ? Color.accentColor : Color.black.opacity(0.42))
                         .frame(width: 26, height: 26)
                     Image(systemName: isSelected ? "checkmark" : "circle")
                         .font(.caption.bold())
@@ -103,7 +116,7 @@ public struct BookshelfBookCardView: View {
                 .padding(6)
             }
 
-            // 底部进度药丸
+            // 底部进度药丸（纯色半透明暗底保证亮暗模式下文字高对比且无二次毛玻璃叠加）
             VStack {
                 Spacer()
                 HStack {
@@ -112,9 +125,9 @@ public struct BookshelfBookCardView: View {
                         .foregroundStyle(.white)
                         .padding(.horizontal, 6)
                         .padding(.vertical, 2)
-                        .background(.ultraThinMaterial)
+                        .background(Color.black.opacity(0.64))
                         .clipShape(Capsule(style: .continuous))
-                        .overlay(Capsule(style: .continuous).stroke(Color.white.opacity(0.3), lineWidth: 0.5))
+                        .overlay(Capsule(style: .continuous).stroke(Color.white.opacity(0.22), lineWidth: 0.5))
                     Spacer()
                 }
                 .padding(6)
@@ -129,7 +142,7 @@ public struct BookshelfBookCardView: View {
                 .foregroundStyle(.primary)
                 .lineLimit(2)
                 .multilineTextAlignment(.leading)
-                .frame(height: 38, alignment: .topLeading)
+                .frame(minHeight: 38, alignment: .topLeading)
 
             Text(book.author)
                 .font(.caption2)

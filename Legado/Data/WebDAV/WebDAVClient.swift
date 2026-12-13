@@ -122,19 +122,8 @@ public final class WebDAVClient: Sendable {
 
     /// 规范化 WebDAV 服务器地址（支持 dav://、davs://、缺省协议自动补全与尾斜杠对齐）
     public static func normalizeBaseUrl(_ raw: String) -> URL? {
-        var trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmed = normalizeSchemePrefix(raw.trimmingCharacters(in: .whitespacesAndNewlines))
         guard !trimmed.isEmpty else { return nil }
-
-        let lower = trimmed.lowercased()
-        if lower.hasPrefix("davs://") {
-            trimmed = "https://" + trimmed.dropFirst("davs://".count)
-        } else if lower.hasPrefix("dav://") {
-            trimmed = "http://" + trimmed.dropFirst("dav://".count)
-        } else if !trimmed.contains("://") {
-            let authority = String(trimmed.prefix { $0 != "/" && $0 != "?" && $0 != "#" })
-            let defaultScheme = isLocalOrExplicitPort(authority) ? "http://" : "https://"
-            trimmed = defaultScheme + trimmed
-        }
 
         let encodedCandidate = trimmed.addingPercentEncoding(withAllowedCharacters: .urlFragmentAllowed)
         guard var components = URLComponents(string: trimmed)
@@ -152,6 +141,23 @@ public final class WebDAVClient: Sendable {
             components.path += "/"
         }
         return components.url
+    }
+
+    private static func normalizeSchemePrefix(_ trimmed: String) -> String {
+        guard !trimmed.isEmpty else { return "" }
+        let lower = trimmed.lowercased()
+        if lower.hasPrefix("davs://") {
+            return "https://" + trimmed.dropFirst("davs://".count)
+        }
+        if lower.hasPrefix("dav://") {
+            return "http://" + trimmed.dropFirst("dav://".count)
+        }
+        if !trimmed.contains("://") {
+            let authority = String(trimmed.prefix { $0 != "/" && $0 != "?" && $0 != "#" })
+            let defaultScheme = isLocalOrExplicitPort(authority) ? "http://" : "https://"
+            return defaultScheme + trimmed
+        }
+        return trimmed
     }
 
     /// 拆分并清理远程子目录路径段
@@ -181,24 +187,35 @@ public final class WebDAVClient: Sendable {
     private static func isLocalOrExplicitPort(_ authority: String) -> Bool {
         let lower = authority.lowercased()
         let hostOnly = lower.split(separator: ":").first.map(String.init) ?? lower
-        if hostOnly == "localhost" || hostOnly.hasSuffix(".local") ||
-            hostOnly.hasPrefix("127.") || hostOnly.hasPrefix("10.") || hostOnly.hasPrefix("192.168.") ||
-            lower.hasPrefix("[::1]") {
-            return true
-        }
-        if hostOnly.hasPrefix("172.") {
-            let parts = hostOnly.split(separator: ".")
-            if parts.count == 4, let secondOctet = Int(parts[1]), (16 ... 31).contains(secondOctet) {
-                return true
-            }
-        }
-        if let colonIndex = lower.lastIndex(of: ":") {
-            let port = lower[lower.index(after: colonIndex)...]
-            if !port.isEmpty && port != "443" {
-                return true
-            }
-        }
-        return false
+        return isLocalHost(hostOnly, rawAuthority: lower)
+            || isPrivateIPv4Host(hostOnly)
+            || hasExplicitNonHTTPSPort(lower)
+    }
+
+    private static func isLocalHost(_ hostOnly: String, rawAuthority: String) -> Bool {
+        hostOnly == "localhost"
+            || hostOnly.hasSuffix(".local")
+            || hostOnly.hasPrefix("127.")
+            || hostOnly.hasPrefix("10.")
+            || hostOnly.hasPrefix("192.168.")
+            || rawAuthority.hasPrefix("[::1]")
+    }
+
+    private static func isPrivateIPv4Host(_ hostOnly: String) -> Bool {
+        guard hostOnly.hasPrefix("172.") else { return false }
+        let parts = hostOnly.split(separator: ".")
+        guard parts.count == 4, let secondOctet = Int(parts[1]) else { return false }
+        return (16 ... 31).contains(secondOctet)
+    }
+
+    private static func hasExplicitNonHTTPSPort(_ lowerAuthority: String) -> Bool {
+        guard let colonIndex = lowerAuthority.lastIndex(of: ":") else { return false }
+        let port = lowerAuthority[lowerAuthority.index(after: colonIndex)...]
+        return !port.isEmpty && port != "443"
+    }
+
+    static func isCancellationError(_ error: Error) -> Bool {
+        error is CancellationError || (error as? URLError)?.code == .cancelled
     }
 
     // MARK: - 连接测试 (PROPFIND + OPTIONS 兼容回退)

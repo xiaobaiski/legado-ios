@@ -8,6 +8,7 @@ public struct AutoScrollReaderView: UIViewRepresentable {
     let contentText: String
     let titlePrefixLength: Int
     var contentRevision: Int = 0
+    var restoreToken: Int = 0
     let initialOffset: Int
     let safeAreaTop: CGFloat
     let safeAreaBottom: CGFloat
@@ -16,7 +17,8 @@ public struct AutoScrollReaderView: UIViewRepresentable {
     let isPaused: Bool
     let onTapCenter: () -> Void
     let onLongPress: () -> Void
-    let onScrollOffsetChanged: (Int) -> Void
+    let onScrollOffsetChanged: (Int, Int) -> Void
+    var onScrollRestoreApplied: ((Int, Int) -> Void)?
     let onPullPrevChapter: () -> Void
     let onReachedBottom: () -> Void
 
@@ -56,25 +58,39 @@ public struct AutoScrollReaderView: UIViewRepresentable {
     public func updateUIView(_ uiView: UITextView, context: Context) {
         let coordinator = context.coordinator
         let chapterChanged = coordinator.lastChapterIndex != chapterIndex
-        let externalJump = !coordinator.isApplyingLocalOffset
-            && coordinator.lastAppliedExternalOffset != initialOffset
-            && abs(coordinator.lastReportedOffset - initialOffset) > 120
+        let tokenChanged = coordinator.lastRestoreToken != restoreToken
+        let externalJump = !coordinator.isApplyingLocalOffset && (
+            tokenChanged || (
+                coordinator.lastAppliedExternalOffset != initialOffset
+                    && abs(coordinator.lastReportedOffset - initialOffset) > 120))
         coordinator.parent = self
-        uiView.backgroundColor = UIColor(config.effectiveBackgroundColor)
+        let targetBg = UIColor(config.effectiveBackgroundColor)
+        if uiView.backgroundColor != targetBg {
+            uiView.backgroundColor = targetBg
+        }
         coordinator.applyContentIfNeeded(to: uiView, resetOffset: chapterChanged || externalJump)
         coordinator.syncDisplayLink()
     }
 
     public static func dismantleUIView(_ textView: UITextView, coordinator: Coordinator) {
-        coordinator.emitCurrentOffset(from: textView)
         coordinator.stopDisplayLink()
+        if let offset = coordinator.pendingFinalOffset(from: textView) {
+            let chapter = coordinator.lastChapterIndex
+            let callback = coordinator.parent.onScrollOffsetChanged
+            Task { @MainActor in
+                callback(chapter, offset)
+            }
+        }
     }
+}
 
+extension AutoScrollReaderView {
     @MainActor
     public final class Coordinator: NSObject, UITextViewDelegate {
         var parent: AutoScrollReaderView
         weak var textView: UITextView?
         var lastChapterIndex = -1
+        var lastRestoreToken = -1
         var lastAppliedExternalOffset = 0
         var lastReportedOffset = 0
         var isApplyingLocalOffset = false
@@ -113,11 +129,15 @@ public struct AutoScrollReaderView: UIViewRepresentable {
                 visualKey: parent.config.pageVisualKey)
             let topInset = max(parent.config.topMargin, parent.safeAreaTop + 8)
             let bottomInset = max(parent.config.bottomMargin, parent.safeAreaBottom + 16) + 56
-            textView.textContainerInset = UIEdgeInsets(
+            let targetInsets = UIEdgeInsets(
                 top: topInset,
                 left: parent.config.leftMargin,
                 bottom: bottomInset,
                 right: parent.config.rightMargin)
+            let insetsChanged = textView.textContainerInset != targetInsets
+            if insetsChanged {
+                textView.textContainerInset = targetInsets
+            }
 
             let contentChanged = renderKey != lastRenderKey
             if contentChanged {
@@ -130,15 +150,32 @@ public struct AutoScrollReaderView: UIViewRepresentable {
             }
 
             if resetOffset || (contentChanged && parent.initialOffset > 0 && lastReportedOffset == 0) {
+                lastRestoreToken = parent.restoreToken
                 lastAppliedExternalOffset = parent.initialOffset
                 lastReportedOffset = parent.initialOffset
                 reachedBottomTriggered = false
                 bottomDwellAccumulator = 0
-                scrollTextView(textView, toCharacterOffset: parent.initialOffset)
+                scrollTextView(
+                    textView,
+                    toCharacterOffset: parent.initialOffset,
+                    chapterIndex: parent.chapterIndex,
+                    notifyApplied: true)
+            } else if contentChanged || insetsChanged {
+                let keepOffset = max(lastReportedOffset, 0)
+                lastAppliedExternalOffset = keepOffset
+                scrollTextView(
+                    textView,
+                    toCharacterOffset: keepOffset,
+                    chapterIndex: parent.chapterIndex,
+                    notifyApplied: false)
             }
         }
 
-        private func scrollTextView(_ textView: UITextView, toCharacterOffset offset: Int) {
+        private func scrollTextView(
+            _ textView: UITextView,
+            toCharacterOffset offset: Int,
+            chapterIndex: Int,
+            notifyApplied: Bool) {
             DispatchQueue.main.async { [weak self, weak textView] in
                 guard let textView else { return }
                 textView.layoutIfNeeded()
@@ -159,12 +196,15 @@ public struct AutoScrollReaderView: UIViewRepresentable {
                 }
                 textView.setContentOffset(CGPoint(x: 0, y: targetY), animated: false)
                 self?.lastAppliedExternalOffset = offset
+                if notifyApplied {
+                    self?.parent.onScrollRestoreApplied?(chapterIndex, offset)
+                }
             }
         }
 
-        func emitCurrentOffset(from textView: UITextView) {
+        func pendingFinalOffset(from textView: UITextView) -> Int? {
             let totalLen = textView.attributedText.length
-            guard totalLen > 0 else { return }
+            guard totalLen > 0, lastChapterIndex >= 0 else { return nil }
             let probe = CGPoint(
                 x: textView.textContainerInset.left + 4,
                 y: max(0, textView.contentOffset.y + textView.textContainerInset.top + 4))
@@ -175,12 +215,17 @@ public struct AutoScrollReaderView: UIViewRepresentable {
                 fractionOfDistanceBetweenInsertionPoints: &fraction)
             let clamped = min(max(index, 0), max(totalLen - 1, 0))
             guard abs(clamped - lastReportedOffset) >= 10 || (clamped == 0 && lastReportedOffset > 0) else {
-                return
+                return nil
             }
+            return clamped
+        }
+
+        func emitCurrentOffset(from textView: UITextView) {
+            guard let clamped = pendingFinalOffset(from: textView) else { return }
             lastReportedOffset = clamped
             lastAppliedExternalOffset = clamped
             isApplyingLocalOffset = true
-            parent.onScrollOffsetChanged(clamped)
+            parent.onScrollOffsetChanged(parent.chapterIndex, clamped)
             isApplyingLocalOffset = false
         }
 
@@ -239,7 +284,7 @@ public struct AutoScrollReaderView: UIViewRepresentable {
             lastTimestamp = 0
         }
 
-        fileprivate func stepScrollTick(timestamp: CFTimeInterval) {
+        func stepScrollTick(timestamp: CFTimeInterval) {
             guard let textView, parent.isAutoScrolling, !parent.isPaused else { return }
             if textView.isTracking || textView.isDragging || textView.isDecelerating {
                 lastTimestamp = timestamp

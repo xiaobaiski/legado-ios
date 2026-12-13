@@ -18,6 +18,8 @@ public struct ReaderView: View {
     @State var isTextActionPresented = false
     @State var readingSessionStart: Date?
     @State var screenKeepOnTask: Task<Void, Never>?
+    @State var lastKeepOnResetAt: Date = .distantPast
+    @State var windowSceneBox = HostingWindowSceneBox()
     @State var volumeHandler = VolumeButtonHandler()
 
     public init(viewModel: ReaderViewModel) {
@@ -80,6 +82,7 @@ public struct ReaderView: View {
                 viewModel.flushRealtimeProgressSync()
                 viewModel.stopAutoPageTimer()
                 volumeHandler.stop()
+                ReaderBatteryMonitoringController.stopMonitoring()
                 restoreSystemDisplaySettings()
             }
             .onChange(of: scenePhase) { _, phase in
@@ -91,11 +94,20 @@ public struct ReaderView: View {
             .onChange(of: viewModel.state.currentPageIndex) { _, _ in
                 scheduleScreenKeepOnTimer(onlyWhenCountingDown: true)
             }
+            .onChange(of: viewModel.state.currentChapterIndex) { _, _ in
+                scheduleScreenKeepOnTimer(onlyWhenCountingDown: true)
+            }
+            .onChange(of: viewModel.state.book.durChapterPos) { _, _ in
+                scheduleScreenKeepOnTimer(onlyWhenCountingDown: true)
+            }
+            .onChange(of: viewModel.state.isHUDVisible) { _, _ in
+                scheduleScreenKeepOnTimer(onlyWhenCountingDown: true)
+            }
             .onChange(of: viewModel.state.config.followSystemBrightness) { _, _ in
-                applySystemDisplaySettings()
+                applyBrightnessSettings()
             }
             .onChange(of: viewModel.state.config.customBrightness) { _, _ in
-                applySystemDisplaySettings()
+                applyBrightnessSettings()
             }
             .onChange(of: viewModel.state.config.keepScreenOnDuration) { _, _ in
                 scheduleScreenKeepOnTimer()
@@ -106,6 +118,10 @@ public struct ReaderView: View {
             .onChange(of: hasModalSheetPresented) { _, _ in
                 updateVolumeButtonBinding()
             }
+            .background(
+                WindowSceneFinder(box: windowSceneBox) {
+                    applyBrightnessSettings()
+                })
         }
         .preferredColorScheme(readerColorScheme)
         .navigationBarBackButtonHidden(true)

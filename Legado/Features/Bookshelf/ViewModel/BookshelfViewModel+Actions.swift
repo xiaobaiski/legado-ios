@@ -2,48 +2,76 @@ import Foundation
 
 extension BookshelfViewModel {
     func performBatchRemove() {
-        let targets = Array(state.selectedBookUrls)
+        let targets = Array(state.displayedSelectedBookUrls)
         guard !targets.isEmpty else { return }
 
         mutationTask?.cancel()
         mutationTask = Task { [weak self] in
             guard let self else { return }
+            var removedCount = 0
+            var lastError: Error?
             for bookUrl in targets {
-                try? await self.removeBookFromShelfUseCase.execute(bookUrl: bookUrl)
+                if Task.isCancelled { return }
+                do {
+                    try await self.removeBookFromShelfUseCase.execute(bookUrl: bookUrl)
+                    removedCount += 1
+                } catch {
+                    lastError = error
+                }
             }
-            let books = (try? await self.getBookshelfUseCase.execute()) ?? []
+            guard !Task.isCancelled else { return }
+            let books = (try? await self.getBookshelfUseCase.execute()) ?? self.state.books
+            guard !Task.isCancelled else { return }
             self.updateState {
                 $0.books = books
                 $0.selectedBookUrls.removeAll()
                 $0.isBatchMode = false
             }
-            self.emitEffect(.showToast("已成功移出 \(targets.count) 本书"))
-            self.emitEffect(.hapticFeedback)
+            if removedCount > 0 {
+                self.emitEffect(.showToast("已成功移出 \(removedCount) 本书"))
+                self.emitEffect(.hapticFeedback)
+            } else if let lastError {
+                self.emitEffect(.showToast("批量移出失败: \(lastError.localizedDescription)"))
+            }
         }
     }
 
     func performBatchMove(groupName: String?) {
-        let targets = state.selectedBookUrls
+        let targets = state.displayedSelectedBookUrls
         guard !targets.isEmpty, let saveBookToShelfUseCase else { return }
 
         let snapshot = state.books
         mutationTask?.cancel()
         mutationTask = Task { [weak self] in
             guard let self else { return }
+            var movedCount = 0
+            var lastError: Error?
             for book in snapshot where targets.contains(book.bookUrl) {
+                if Task.isCancelled { return }
                 var updated = book
                 updated.groupName = groupName
-                try? await saveBookToShelfUseCase.execute(updated)
+                do {
+                    try await saveBookToShelfUseCase.execute(updated)
+                    movedCount += 1
+                } catch {
+                    lastError = error
+                }
             }
-            let books = (try? await self.getBookshelfUseCase.execute()) ?? []
+            guard !Task.isCancelled else { return }
+            let books = (try? await self.getBookshelfUseCase.execute()) ?? self.state.books
+            guard !Task.isCancelled else { return }
             self.updateState {
                 $0.books = books
                 $0.selectedBookUrls.removeAll()
                 $0.isBatchMode = false
             }
-            let targetTitle = groupName ?? "未分组"
-            self.emitEffect(.showToast("已将 \(targets.count) 本书移动至「\(targetTitle)」"))
-            self.emitEffect(.hapticFeedback)
+            if movedCount > 0 {
+                let targetTitle = groupName ?? "未分组"
+                self.emitEffect(.showToast("已将 \(movedCount) 本书移动至「\(targetTitle)」"))
+                self.emitEffect(.hapticFeedback)
+            } else if let lastError {
+                self.emitEffect(.showToast("批量移动失败: \(lastError.localizedDescription)"))
+            }
         }
     }
 
@@ -54,14 +82,21 @@ extension BookshelfViewModel {
         mutationTask?.cancel()
         mutationTask = Task { [weak self] in
             guard let self else { return }
-            var updated = book
-            updated.groupName = groupName
-            try? await saveBookToShelfUseCase.execute(updated)
-            let books = (try? await self.getBookshelfUseCase.execute()) ?? []
-            self.updateState { $0.books = books }
-            let targetTitle = groupName ?? "未分组"
-            self.emitEffect(.showToast("已将《\(book.name)》移动至「\(targetTitle)」"))
-            self.emitEffect(.hapticFeedback)
+            do {
+                var updated = book
+                updated.groupName = groupName
+                try await saveBookToShelfUseCase.execute(updated)
+                guard !Task.isCancelled else { return }
+                let books = try await self.getBookshelfUseCase.execute()
+                guard !Task.isCancelled else { return }
+                self.updateState { $0.books = books }
+                let targetTitle = groupName ?? "未分组"
+                self.emitEffect(.showToast("已将《\(book.name)》移动至「\(targetTitle)」"))
+                self.emitEffect(.hapticFeedback)
+            } catch {
+                guard !Task.isCancelled else { return }
+                self.emitEffect(.showToast("移动分组失败: \(error.localizedDescription)"))
+            }
         }
     }
 
@@ -76,11 +111,17 @@ extension BookshelfViewModel {
         mutationTask?.cancel()
         mutationTask = Task { [weak self] in
             guard let self else { return }
-            let group = BookGroup(name: trimmed, order: nextOrder)
-            try? await self.saveBookGroupUseCase?.execute(group)
-            self.loadData()
-            self.emitEffect(.showToast("分组「\(trimmed)」创建成功"))
-            self.emitEffect(.hapticFeedback)
+            do {
+                let group = BookGroup(name: trimmed, order: nextOrder)
+                try await self.saveBookGroupUseCase?.execute(group)
+                guard !Task.isCancelled else { return }
+                self.loadData(force: true)
+                self.emitEffect(.showToast("分组「\(trimmed)」创建成功"))
+                self.emitEffect(.hapticFeedback)
+            } catch {
+                guard !Task.isCancelled else { return }
+                self.emitEffect(.showToast("创建分组失败: \(error.localizedDescription)"))
+            }
         }
     }
 
@@ -90,20 +131,28 @@ extension BookshelfViewModel {
         mutationTask?.cancel()
         mutationTask = Task { [weak self] in
             guard let self else { return }
-            try? await self.deleteBookGroupUseCase?.execute(id: id)
-            if let deletedName, let saveBookToShelfUseCase {
-                for book in snapshotBooks where book.groupName == deletedName {
-                    var updated = book
-                    updated.groupName = nil
-                    try? await saveBookToShelfUseCase.execute(updated)
+            do {
+                try await self.deleteBookGroupUseCase?.execute(id: id)
+                guard !Task.isCancelled else { return }
+                if let deletedName, let saveBookToShelfUseCase {
+                    for book in snapshotBooks where book.groupName == deletedName {
+                        if Task.isCancelled { return }
+                        var updated = book
+                        updated.groupName = nil
+                        try await saveBookToShelfUseCase.execute(updated)
+                    }
+                    guard !Task.isCancelled else { return }
+                    if self.state.selectedGroup == deletedName {
+                        self.updateState { $0.selectedGroup = "全部" }
+                    }
                 }
-                if self.state.selectedGroup == deletedName {
-                    self.updateState { $0.selectedGroup = "全部" }
-                }
+                self.loadData(force: true)
+                self.emitEffect(.showToast("已删除分组"))
+                self.emitEffect(.hapticFeedback)
+            } catch {
+                guard !Task.isCancelled else { return }
+                self.emitEffect(.showToast("删除分组失败: \(error.localizedDescription)"))
             }
-            self.loadData()
-            self.emitEffect(.showToast("已删除分组"))
-            self.emitEffect(.hapticFeedback)
         }
     }
 
@@ -118,18 +167,26 @@ extension BookshelfViewModel {
         mutationTask?.cancel()
         mutationTask = Task { [weak self] in
             guard let self else { return }
-            var updated = book
-            updated.name = trimmedName
-            updated.author = resolvedAuthor
-            try? await saveBookToShelfUseCase.execute(updated)
-            try? await self.bookmarkRepository?.updateBookMetadata(
-                bookUrl: bookUrl,
-                bookName: trimmedName,
-                bookAuthor: resolvedAuthor)
-            let books = (try? await self.getBookshelfUseCase.execute()) ?? []
-            self.updateState { $0.books = books }
-            self.emitEffect(.showToast("已更新《\(trimmedName)》信息"))
-            self.emitEffect(.hapticFeedback)
+            do {
+                var updated = book
+                updated.name = trimmedName
+                updated.author = resolvedAuthor
+                try await saveBookToShelfUseCase.execute(updated)
+                guard !Task.isCancelled else { return }
+                try await self.bookmarkRepository?.updateBookMetadata(
+                    bookUrl: bookUrl,
+                    bookName: trimmedName,
+                    bookAuthor: resolvedAuthor)
+                guard !Task.isCancelled else { return }
+                let books = try await self.getBookshelfUseCase.execute()
+                guard !Task.isCancelled else { return }
+                self.updateState { $0.books = books }
+                self.emitEffect(.showToast("已更新《\(trimmedName)》信息"))
+                self.emitEffect(.hapticFeedback)
+            } catch {
+                guard !Task.isCancelled else { return }
+                self.emitEffect(.showToast("更新书籍信息失败: \(error.localizedDescription)"))
+            }
         }
     }
 }

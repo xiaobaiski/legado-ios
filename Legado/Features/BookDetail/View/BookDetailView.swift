@@ -2,6 +2,7 @@ import SwiftUI
 
 /// 书籍详情页面视图 (纯声明式渲染 View = f(State))
 public struct BookDetailView: View {
+    @Environment(\.colorScheme) var colorScheme
     @Environment(\.dismiss) private var dismiss
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
     @EnvironmentObject private var environment: AppEnvironment
@@ -13,6 +14,10 @@ public struct BookDetailView: View {
 
     public init(viewModel: BookDetailViewModel) {
         _viewModel = StateObject(wrappedValue: viewModel)
+    }
+
+    var glassBorderColor: Color {
+        colorScheme == .dark ? Color.white.opacity(0.15) : Color.white.opacity(0.35)
     }
 
     public var body: some View {
@@ -38,7 +43,7 @@ public struct BookDetailView: View {
             // 背景渐变与毛玻璃环境光
             ZStack {
                 if viewModel.state.book.coverUrl != nil {
-                    BookCoverImage(coverUrl: viewModel.state.book.coverUrl) {
+                    BookCoverImage(coverUrl: viewModel.state.book.coverUrl, targetPixelSize: 120) {
                         Color.clear
                     }
                     .blur(radius: 60)
@@ -52,7 +57,7 @@ public struct BookDetailView: View {
         .toolbar {
             ToolbarItem(placement: .topBarTrailing) {
                 Button {
-                    viewModel.send(.loadDetail)
+                    viewModel.send(.refreshDetail)
                 } label: {
                     if viewModel.state.isLoading {
                         ProgressView()
@@ -75,6 +80,8 @@ public struct BookDetailView: View {
                     isReverse: viewModel.state.isReverseToc,
                     searchText: viewModel.state.tocSearchText,
                     bookmarks: viewModel.state.bookmarks,
+                    precomputedChapters: viewModel.state.displayedChapters,
+                    tocRevision: viewModel.state.tocRevision,
                     onToggleReverse: { viewModel.send(.toggleTocReverse) },
                     onSearchChange: { viewModel.send(.updateTocSearch($0)) },
                     onSelectChapter: { viewModel.send(.selectChapter($0)) },
@@ -83,30 +90,7 @@ public struct BookDetailView: View {
         }
         .sensoryFeedback(.impact(weight: .light), trigger: hapticTrigger)
         .onReceive(viewModel.effectPublisher) { effect in
-            switch effect {
-            case let .showToast(msg):
-                toastMessage = msg
-                Task {
-                    try? await Task.sleep(nanoseconds: 2_000_000_000)
-                    if toastMessage == msg {
-                        toastMessage = nil
-                    }
-                }
-
-            case .hapticFeedback:
-                if ReaderConfigStore.isHapticEnabled {
-                    hapticTrigger.toggle()
-                }
-
-            case let .navigateToReader(chapterIndex):
-                readerDestination = ReaderDestination(book: viewModel.state.book, chapterIndex: chapterIndex)
-
-            case let .navigateToBookmark(chapterIndex, offset):
-                readerDestination = ReaderDestination(
-                    book: viewModel.state.book,
-                    chapterIndex: chapterIndex,
-                    initialOffset: offset)
-            }
+            handleEffect(effect)
         }
         .fullScreenCover(
             item: $readerDestination,
@@ -120,12 +104,7 @@ public struct BookDetailView: View {
         .alert("移出书架", isPresented: $isShowingRemoveConfirm) {
             Button("取消", role: .cancel) {}
             Button("确认移出", role: .destructive) {
-                let isLocal = viewModel.state.book.isLocalFile
                 viewModel.send(.toggleBookshelf)
-                environment.notifyBookshelfNeedsRefresh()
-                if isLocal {
-                    dismiss()
-                }
             }
         } message: {
             Text("确定将《\(viewModel.state.book.name)》从书架移出吗？本地书籍的章节正文与封面也会同步删除。")
@@ -154,16 +133,54 @@ public struct BookDetailView: View {
         }
     }
 
-    // MARK: - 头部大卡片
+    private func handleEffect(_ effect: BookDetailEffect) {
+        switch effect {
+        case let .showToast(msg):
+            toastMessage = msg
+            Task {
+                try? await Task.sleep(nanoseconds: 2_000_000_000)
+                if toastMessage == msg {
+                    toastMessage = nil
+                }
+            }
 
-    private var headerCard: some View {
+        case .hapticFeedback:
+            if ReaderConfigStore.isHapticEnabled {
+                hapticTrigger.toggle()
+            }
+
+        case let .navigateToReader(chapterIndex):
+            readerDestination = ReaderDestination(book: viewModel.state.book, chapterIndex: chapterIndex)
+
+        case let .navigateToBookmark(chapterIndex, offset):
+            readerDestination = ReaderDestination(
+                book: viewModel.state.book,
+                chapterIndex: chapterIndex,
+                initialOffset: offset)
+
+        case .didAddToShelf:
+            environment.notifyBookshelfNeedsRefresh()
+
+        case let .didRemoveFromShelf(shouldDismiss):
+            environment.notifyBookshelfNeedsRefresh()
+            if shouldDismiss {
+                dismiss()
+            }
+        }
+    }
+}
+
+// MARK: - 头部大卡片与操作按钮
+
+private extension BookDetailView {
+    var headerCard: some View {
         let isWide = horizontalSizeClass == .regular
         let coverW: CGFloat = isWide ? 124 : 100
         let coverH: CGFloat = isWide ? 172 : 138
 
         return HStack(alignment: .top, spacing: isWide ? 22 : 16) {
             // 封面图
-            BookCoverImage(coverUrl: viewModel.state.book.coverUrl) {
+            BookCoverImage(coverUrl: viewModel.state.book.coverUrl, targetPixelSize: 480) {
                 placeholderCover
             }
             .frame(width: coverW, height: coverH)
@@ -186,7 +203,7 @@ public struct BookDetailView: View {
                             .padding(.horizontal, 6)
                             .padding(.vertical, 2)
                             .background(Color.secondary.opacity(0.12))
-                            .clipShape(RoundedRectangle(cornerRadius: 4))
+                            .clipShape(RoundedRectangle(cornerRadius: 4, style: .continuous))
                     }
 
                     if let wordCount = viewModel.state.book.wordCount, !wordCount.isEmpty {
@@ -195,7 +212,7 @@ public struct BookDetailView: View {
                             .padding(.horizontal, 6)
                             .padding(.vertical, 2)
                             .background(Color.secondary.opacity(0.12))
-                            .clipShape(RoundedRectangle(cornerRadius: 4))
+                            .clipShape(RoundedRectangle(cornerRadius: 4, style: .continuous))
                     }
                 }
 
@@ -216,13 +233,13 @@ public struct BookDetailView: View {
         }
         .padding(16)
         .background(.ultraThinMaterial)
-        .clipShape(RoundedRectangle(cornerRadius: 16))
+        .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
         .overlay(
-            RoundedRectangle(cornerRadius: 16)
-                .stroke(.white.opacity(0.15), lineWidth: 0.5))
+            RoundedRectangle(cornerRadius: 16, style: .continuous)
+                .stroke(glassBorderColor, lineWidth: 0.5))
     }
 
-    private var placeholderCover: some View {
+    var placeholderCover: some View {
         ZStack {
             Color.secondary.opacity(0.15)
             Image(systemName: "book.closed")
@@ -232,9 +249,7 @@ public struct BookDetailView: View {
         .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 
-    // MARK: - 操作按钮栏
-
-    private var actionButtons: some View {
+    var actionButtons: some View {
         let book = viewModel.state.book
         let hasStarted = book.durChapterIndex > 0 || book.durChapterPos > 0 || book.durChapterTime > 0
         return HStack(spacing: 12) {

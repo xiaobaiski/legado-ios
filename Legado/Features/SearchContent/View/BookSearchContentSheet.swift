@@ -2,6 +2,7 @@ import SwiftUI
 
 /// 液态玻璃正文内容检索抽屉 (Search In Book Content Sheet)
 public struct BookSearchContentSheet: View {
+    @Environment(\.colorScheme) private var colorScheme
     @Environment(\.dismiss) private var dismiss
     @StateObject private var viewModel: BookSearchContentViewModel
     @State private var hapticTrigger = false
@@ -13,6 +14,10 @@ public struct BookSearchContentSheet: View {
         onSelectMatch: @escaping (Int, Int) -> Void) {
         _viewModel = StateObject(wrappedValue: viewModel)
         self.onSelectMatch = onSelectMatch
+    }
+
+    private var trimmedQuery: String {
+        viewModel.state.query.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
     public var body: some View {
@@ -33,8 +38,8 @@ public struct BookSearchContentSheet: View {
                             .foregroundStyle(.secondary)
                         Spacer()
                     }
-                } else if viewModel.state.matches.isEmpty, !viewModel.state.query.isEmpty {
-                    ContentUnavailableView.search(text: viewModel.state.query)
+                } else if viewModel.state.matches.isEmpty, !trimmedQuery.isEmpty {
+                    ContentUnavailableView.search(text: trimmedQuery)
                 } else if viewModel.state.matches.isEmpty {
                     ContentUnavailableView(
                         "搜索正文内容",
@@ -75,7 +80,8 @@ public struct BookSearchContentSheet: View {
     }
 
     private var searchBar: some View {
-        HStack(spacing: 8) {
+        let strokeColor = colorScheme == .dark ? Color.white.opacity(0.15) : Color.primary.opacity(0.12)
+        return HStack(spacing: 8) {
             Image(systemName: "magnifyingglass")
                 .foregroundStyle(.secondary)
 
@@ -86,6 +92,10 @@ public struct BookSearchContentSheet: View {
                     set: { viewModel.send(.updateQuery($0)) }))
                 .textFieldStyle(.plain)
                 .autocorrectionDisabled()
+                .submitLabel(.search)
+                .onSubmit {
+                    viewModel.send(.search)
+                }
 
             if !viewModel.state.query.isEmpty {
                 Button {
@@ -103,17 +113,27 @@ public struct BookSearchContentSheet: View {
                 .fill(Color.secondary.opacity(0.12))
                 .overlay(
                     RoundedRectangle(cornerRadius: 12, style: .continuous)
-                        .stroke(Color.white.opacity(0.15), lineWidth: 0.5)))
+                        .stroke(strokeColor, lineWidth: 0.5)))
     }
 
     private var matchListView: some View {
         ScrollView {
             LazyVStack(alignment: .leading, spacing: 10) {
-                Text("共找到 \(viewModel.state.totalMatchesCount) 处匹配")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                    .padding(.horizontal, 16)
-                    .padding(.top, 4)
+                HStack(spacing: 8) {
+                    let countText = viewModel.state.isMatchLimitReached
+                        ? "已展示前 \(viewModel.state.totalMatchesCount) 处匹配（请细化关键词）"
+                        : "共找到 \(viewModel.state.totalMatchesCount) 处匹配"
+                    Text(countText)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+
+                    if viewModel.state.isSearching {
+                        ProgressView()
+                            .controlSize(.mini)
+                    }
+                }
+                .padding(.horizontal, 16)
+                .padding(.top, 4)
 
                 ForEach(viewModel.state.matches) { match in
                     matchCard(match)
@@ -125,7 +145,11 @@ public struct BookSearchContentSheet: View {
     }
 
     private func matchCard(_ match: BookSearchMatch) -> some View {
-        Button {
+        let cardFill = Color(uiColor: .secondarySystemGroupedBackground)
+            .opacity(colorScheme == .dark ? 0.55 : 0.88)
+        let cardStroke = colorScheme == .dark ? Color.white.opacity(0.15) : Color.primary.opacity(0.10)
+
+        return Button {
             viewModel.send(.selectMatch(match))
         } label: {
             VStack(alignment: .leading, spacing: 6) {
@@ -151,11 +175,10 @@ public struct BookSearchContentSheet: View {
             .padding(14)
             .background(
                 RoundedRectangle(cornerRadius: 14, style: .continuous)
-                    .fill(Color.white.opacity(0.08))
+                    .fill(cardFill)
                     .overlay(
                         RoundedRectangle(cornerRadius: 14, style: .continuous)
-                            .stroke(Color.white.opacity(0.15), lineWidth: 0.5)))
-            .shadow(color: .black.opacity(0.03), radius: 6, y: 2)
+                            .stroke(cardStroke, lineWidth: 0.5)))
         }
         .buttonStyle(.plain)
     }

@@ -2,8 +2,10 @@ import Foundation
 
 /// 书籍详情用户交互意图
 public enum BookDetailIntent: ViewIntent, Equatable, Sendable {
-    /// 加载/刷新书籍详情与目录
+    /// 加载书籍详情与目录（优先使用本地缓存）
     case loadDetail
+    /// 手动刷新书籍详情与目录（允许触发本地 TXT 重分章）
+    case refreshDetail
     /// 加入或移出书架
     case toggleBookshelf
     /// 打开目录抽屉
@@ -28,4 +30,6 @@ public enum BookDetailEffect: ViewEffect, Equatable, Sendable {
     case navigateToReader(chapterIndex: Int)
     case navigateToBookmark(chapterIndex: Int, offset: Int)
     case hapticFeedback
+    case didAddToShelf
+    case didRemoveFromShelf(shouldDismiss: Bool)
 }

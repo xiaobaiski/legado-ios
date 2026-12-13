@@ -3,6 +3,7 @@ import UniformTypeIdentifiers
 
 /// Legado 兼容 TXT 目录分章规则管理视图（同步支持 `txtTocRule.json` 导入导出）
 public struct TxtTocRuleManageView: View {
+    @EnvironmentObject private var environment: AppEnvironment
     @StateObject private var viewModel = TxtTocRuleManageViewModel()
     @State private var editingRule: TxtTocRule?
     @State private var isShowingJsonPicker = false
@@ -15,17 +16,28 @@ public struct TxtTocRuleManageView: View {
     }
 
     public var body: some View {
-        List {
-            Section {
-                ForEach(viewModel.rules) { rule in
-                    tocRuleRow(rule)
+        Group {
+            if viewModel.isLoading && viewModel.rules.isEmpty {
+                ProgressView("正在加载目录规则...")
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else {
+                List {
+                    Section {
+                        ForEach(viewModel.rules) { rule in
+                            tocRuleRow(rule)
+                        }
+                    } footer: {
+                        Text("导入本地 TXT 书籍时，引擎会自动从已启用的规则中评分选出匹配率最高的目录规则，完全兼容 Legado Android `txtTocRule.json`。")
+                    }
                 }
-            } footer: {
-                Text("导入本地 TXT 书籍时，引擎会自动从已启用的规则中评分选出匹配率最高的目录规则，完全兼容 Legado Android `txtTocRule.json`。")
             }
         }
         .onAppear {
             viewModel.onRulesMutated = onRulesChanged
+            viewModel.reload()
+        }
+        .onReceive(environment.rulesRefreshSubject) { _ in
+            viewModel.reload()
         }
         .navigationTitle("TXT 目录分章规则")
         .navigationBarTitleDisplayMode(.inline)
@@ -70,7 +82,7 @@ public struct TxtTocRuleManageView: View {
             }
         }
         .sheet(item: $editingRule) { rule in
-            TxtTocRuleEditorSheet(rule: rule, viewModel: viewModel) { saved in
+            TxtTocRuleEditorSheet(rule: rule) { saved in
                 viewModel.save(saved)
             }
         }
@@ -104,9 +116,15 @@ public struct TxtTocRuleManageView: View {
                     .foregroundStyle(.white)
                     .padding(.horizontal, 16)
                     .padding(.vertical, 8)
-                    .background(.ultraThinMaterial)
-                    .background(Color.black.opacity(0.6))
+                    .background {
+                        ZStack {
+                            Rectangle().fill(.ultraThinMaterial)
+                            Color.black.opacity(0.58)
+                        }
+                    }
                     .clipShape(Capsule(style: .continuous))
+                    .overlay(Capsule(style: .continuous).stroke(Color.white.opacity(0.22), lineWidth: 0.5))
+                    .shadow(color: .black.opacity(0.15), radius: 8, y: 4)
                     .padding(.bottom, 20)
             }
         }
@@ -157,18 +175,26 @@ public struct TxtTocRuleManageView: View {
     }
 }
 
+private struct TxtTocPreviewKey: Equatable, Sendable {
+    let pattern: String
+    let sample: String
+}
+
 private struct TxtTocRuleEditorSheet: View {
     @Environment(\.dismiss) private var dismiss
     @State private var draft: TxtTocRule
     @State private var sampleText: String
-    let viewModel: TxtTocRuleManageViewModel
+    @State private var previewMatches: [String] = []
     let onSave: (TxtTocRule) -> Void
 
-    init(rule: TxtTocRule, viewModel: TxtTocRuleManageViewModel, onSave: @escaping (TxtTocRule) -> Void) {
+    init(rule: TxtTocRule, onSave: @escaping (TxtTocRule) -> Void) {
         _draft = State(initialValue: rule)
         _sampleText = State(initialValue: rule.example ?? "第一章 宿命之始\n正文内容...\n第二章 风起云涌")
-        self.viewModel = viewModel
         self.onSave = onSave
+    }
+
+    private var previewKey: TxtTocPreviewKey {
+        TxtTocPreviewKey(pattern: draft.rule, sample: sampleText)
     }
 
     var body: some View {
@@ -191,13 +217,12 @@ private struct TxtTocRuleEditorSheet: View {
 
                 Section("实时匹配预览") {
                     TextField("输入测试文本（支持多行）", text: $sampleText, axis: .vertical)
-                    let matches = viewModel.testRuleMatches(pattern: draft.rule, sample: sampleText)
-                    if matches.isEmpty {
+                    if previewMatches.isEmpty {
                         Text("未匹配到章节标题")
                             .font(.caption)
                             .foregroundStyle(.secondary)
                     } else {
-                        ForEach(Array(matches.prefix(5).enumerated()), id: \.offset) { _, hit in
+                        ForEach(Array(previewMatches.prefix(5).enumerated()), id: \.offset) { _, hit in
                             Label(hit, systemImage: "checkmark.circle.fill")
                                 .font(.caption)
                                 .foregroundStyle(.green)
@@ -223,5 +248,20 @@ private struct TxtTocRuleEditorSheet: View {
         }
         .presentationDetents([.medium, .large])
         .presentationBackground(.ultraThinMaterial)
+        .task(id: previewKey) {
+            let pattern = previewKey.pattern
+            let sample = previewKey.sample
+            guard !pattern.isEmpty, !sample.isEmpty else {
+                previewMatches = []
+                return
+            }
+            try? await Task.sleep(nanoseconds: 180_000_000)
+            guard !Task.isCancelled else { return }
+            let hits = await Task.detached(priority: .userInitiated) {
+                TxtTocRuleManageViewModel.evaluateMatches(pattern: pattern, sample: sample, limit: 5)
+            }.value
+            guard !Task.isCancelled else { return }
+            previewMatches = hits
+        }
     }
 }

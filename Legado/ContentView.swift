@@ -31,6 +31,8 @@ struct ContentView: View {
     @EnvironmentObject private var environment: AppEnvironment
     @State private var selectedTab: MainTab = .bookshelf
     @State private var demoReaderPresented = false
+    @State private var syncPullTask: Task<Void, Never>?
+    @State private var lastSyncPullAt: Date = .distantPast
 
     private var resolvedColorScheme: ColorScheme? {
         (AppAppearanceMode(rawValue: appearanceModeRaw) ?? .system).colorScheme
@@ -78,19 +80,27 @@ struct ContentView: View {
             environment.enqueueExternalImport(url)
         }
         .task {
-            _ = await environment.webDAVRealtimeSyncService.pullLatestProgressIfNeeded()
-            _ = await environment.webDAVRealtimeSyncService.pullLatestRulesIfNeeded()
+            triggerRealtimeSyncPullIfNeeded()
         }
         .onChange(of: scenePhase) { _, phase in
             if phase == .active {
-                Task {
-                    _ = await environment.webDAVRealtimeSyncService.pullLatestProgressIfNeeded()
-                    _ = await environment.webDAVRealtimeSyncService.pullLatestRulesIfNeeded()
-                }
+                triggerRealtimeSyncPullIfNeeded()
             } else if phase == .background {
                 environment.webDAVRealtimeSyncService.flushPendingProgressPush()
                 environment.webDAVRealtimeSyncService.flushPendingRulesPush()
             }
+        }
+    }
+
+    private func triggerRealtimeSyncPullIfNeeded() {
+        guard syncPullTask == nil else { return }
+        let now = Date()
+        guard now.timeIntervalSince(lastSyncPullAt) >= 5 else { return }
+        lastSyncPullAt = now
+        syncPullTask = Task {
+            defer { syncPullTask = nil }
+            _ = await environment.webDAVRealtimeSyncService.pullLatestProgressIfNeeded()
+            _ = await environment.webDAVRealtimeSyncService.pullLatestRulesIfNeeded()
         }
     }
 }

@@ -40,7 +40,7 @@ public final class TxtTocRuleStore: @unchecked Sendable {
     }
 
     public func enabledRules() -> [TxtTocRule] {
-        loadRules().filter { $0.enable && $0.isValid }
+        loadRules().filter { $0.enable && !$0.rule.isEmpty }
     }
 
     public func saveRules(_ rules: [TxtTocRule]) {

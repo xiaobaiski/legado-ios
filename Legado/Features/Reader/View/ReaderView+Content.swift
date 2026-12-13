@@ -45,6 +45,10 @@ extension ReaderView {
         let isPaused = viewModel.state.isHUDVisible
             || viewModel.state.isMoreSettingsVisible
             || viewModel.state.isTocSheetVisible
+            || isFontChooserPresented
+            || isTextActionPresented
+            || isSearchContentPresented
+            || scenePhase != .active
         let chapterTitle = viewModel.state.currentChapter?.title ?? ""
 
         return ZStack(alignment: .bottom) {
@@ -54,6 +58,7 @@ extension ReaderView {
                 contentText: viewModel.state.currentChapterText,
                 titlePrefixLength: viewModel.state.pages.first?.titlePrefixLength ?? 0,
                 contentRevision: viewModel.state.contentRevision,
+                restoreToken: viewModel.state.scrollRestoreToken,
                 initialOffset: viewModel.currentScrollTargetOffset,
                 safeAreaTop: safeArea.top,
                 safeAreaBottom: safeArea.bottom,
@@ -68,8 +73,13 @@ extension ReaderView {
                         isTextActionPresented = true
                     }
                 },
-                onScrollOffsetChanged: { offset in
-                    viewModel.send(.syncScrollOffset(offset))
+                onScrollOffsetChanged: { chapterIndex, offset in
+                    if viewModel.state.currentChapterIndex == chapterIndex {
+                        viewModel.send(.syncScrollOffset(offset))
+                    }
+                },
+                onScrollRestoreApplied: { chapterIndex, offset in
+                    viewModel.send(.acknowledgeScrollRestore(chapterIndex: chapterIndex, offset: offset))
                 },
                 onPullPrevChapter: {
                     navigateAdjacentChapter(delta: -1)
@@ -97,8 +107,10 @@ extension ReaderView {
             chapterIndex: state.currentChapterIndex,
             totalChapters: state.chapters.count,
             prevChapterTailPage: state.prevChapterTailPage,
+            prevChapterTailLeftPage: state.prevChapterTailLeftPage,
             prevChapterPageCount: state.prevChapterPageCount,
             nextChapterHeadPage: state.nextChapterHeadPage,
+            nextChapterSecondPage: state.nextChapterSecondPage,
             nextChapterPageCount: state.nextChapterPageCount,
             config: state.config,
             isDualPage: isDual,
@@ -135,10 +147,13 @@ extension ReaderView {
             chapterIndex: state.currentChapterIndex,
             totalChapters: state.chapters.count,
             prevChapterTailPage: state.prevChapterTailPage,
+            prevChapterTailLeftPage: state.prevChapterTailLeftPage,
             prevChapterPageCount: state.prevChapterPageCount,
             nextChapterHeadPage: state.nextChapterHeadPage,
+            nextChapterSecondPage: state.nextChapterSecondPage,
             nextChapterPageCount: state.nextChapterPageCount,
             contentRevision: state.contentRevision,
+            isLoading: state.isLoading,
             config: config,
             isDualPage: isDual,
             maxSingleWidth: nil,
@@ -183,6 +198,7 @@ extension ReaderView {
                     totalPages: viewModel.state.pages.count,
                     totalChapters: viewModel.state.chapters.count,
                     config: viewModel.state.config)
+                    .equatable()
             } else if let page = viewModel.state.currentPage {
                 ReaderPageView(
                     page: page,

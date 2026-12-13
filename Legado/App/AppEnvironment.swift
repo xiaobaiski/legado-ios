@@ -61,7 +61,7 @@ public final class AppEnvironment: ObservableObject {
             bookCacheRepository: cacheRepo,
             bookmarkRepository: bookmarkRepo)
         self.getBookDetailUseCase = GetBookDetailUseCase(bookRepository: bookRepo)
-        self.getBookTocUseCase = GetBookTocUseCase(bookRepository: bookRepo)
+        self.getBookTocUseCase = GetBookTocUseCase(bookRepository: bookRepo, bookCacheRepository: cacheRepo)
         self.getChapterContentUseCase = GetChapterContentUseCase(cacheRepository: cacheRepo)
         self.manageBookCacheUseCase = ManageBookCacheUseCase(bookCacheRepository: cacheRepo)
 
@@ -102,31 +102,15 @@ public final class AppEnvironment: ObservableObject {
             self?.notifyRulesNeedsRefresh()
         }
         if !inMemory {
-            LocalFontManager.shared.registerAllStoredFonts()
+            Task.detached(priority: .utility) {
+                _ = LocalFontManager.shared.registerAllStoredFonts()
+            }
             let launchArgs = ProcessInfo.processInfo.arguments
             let isUIDemo = launchArgs.contains("--open-reader-demo") || launchArgs.contains("--open-reader-hud")
             if !UserDefaults.standard.bool(forKey: Self.sampleSeededDefaultsKey) || isUIDemo {
-                primeSampleChapterCache()
                 seedInitialDataIfNeeded()
             }
         }
-    }
-
-    private func primeSampleChapterCache() {
-        let sampleBookUrl = "local://sample/circle_of_inevitability"
-        let sampleContent = """
-        　　夜幕降临，微凉的晚风吹拂过荒野，带来了远处不知名野兽的低沉吼声。
-        　　卢米安站在高耸的崖壁顶端，俯瞰着下方若隐若现的村落灯火。在这个充满神秘与超凡的世界里，每一个看似宁静的黑夜背后，都潜藏着凡人难以窥见的波诡云谲。
-        　　他下意识地摸了摸胸前的银质吊坠，冰冷的金属触感让他狂躁的心绪稍微平复了一些。根据那位神秘女士的指引，只要在特定的星象下完成仪式，就能真正迈入第一序列。
-        　　但仪式所需要的祭品并不简单，除了罕见的灵界生物毛发，还需要一份真正直面疯狂与恐惧的勇气。
-        　　狂风渐起，天空中厚重的铅云缓缓移动，露出了那一弯猩红如血的残月。命运的齿轮，已在此刻悄然转动。
-        　　“时间差不多了。”卢米安低声自语，转身踏上了通往古老遗迹的荒凉小道。
-        """
-
-        getChapterContentUseCase.saveChapterCache(
-            content: sampleContent,
-            bookUrl: sampleBookUrl,
-            index: 0)
     }
 
     private func seedInitialDataIfNeeded() {
@@ -209,12 +193,18 @@ public final class AppEnvironment: ObservableObject {
     private static func makeBackgroundTaskStarter() -> RealtimeBackgroundTaskStarter {
         { onExpire in
             let state = RealtimeBackgroundTaskHolder()
-            state.taskId = UIApplication.shared.beginBackgroundTask(withName: "LegadoWebDAVRealtimeSync") {
-                Task { @MainActor in
-                    onExpire()
-                    state.end()
+            state.setTaskId(UIApplication.shared.beginBackgroundTask(withName: "LegadoWebDAVRealtimeSync") {
+                if Thread.isMainThread {
+                    MainActor.assumeIsolated {
+                        onExpire()
+                    }
+                } else {
+                    Task { @MainActor in
+                        onExpire()
+                    }
                 }
-            }
+                state.end()
+            })
             return {
                 state.end()
             }
@@ -232,22 +222,29 @@ public final class AppEnvironment: ObservableObject {
             searchUseCase: searchBookContentUseCase)
     }
 
-    /// 暂存外部“用 Legado 打开”的文件链接并立即复制至安全临时区（防安全作用域过期与 Inbox 残留）
+    /// 暂存外部“用 Legado 打开”的文件链接并在后台复制至安全临时区（防主线程卡顿、安全作用域过期与 Inbox 残留）
     public func enqueueExternalImport(_ url: URL) {
-        let staged = stageExternalImportURL(url)
-        pendingExternalImportURLs.append(staged)
-        externalFileImportSubject.send(())
+        let accessing = url.startAccessingSecurityScopedResource()
+        Task.detached(priority: .userInitiated) { [weak self] in
+            let staged = Self.stageExternalImportURL(url, accessingSecurityScope: accessing)
+            await MainActor.run {
+                guard let self else { return }
+                self.pendingExternalImportURLs.append(staged)
+                self.externalFileImportSubject.send(())
+            }
+        }
     }
 
-    private func stageExternalImportURL(_ sourceUrl: URL) -> URL {
+    private nonisolated static func stageExternalImportURL(
+        _ sourceUrl: URL,
+        accessingSecurityScope: Bool) -> URL {
         let fileManager = FileManager.default
         let stagingDir = fileManager.temporaryDirectory
             .appendingPathComponent("LegadoImportStaging/\(UUID().uuidString)", isDirectory: true)
         let targetUrl = stagingDir.appendingPathComponent(sourceUrl.lastPathComponent)
 
-        let accessing = sourceUrl.startAccessingSecurityScopedResource()
         defer {
-            if accessing {
+            if accessingSecurityScope {
                 sourceUrl.stopAccessingSecurityScopedResource()
             }
         }
@@ -259,6 +256,7 @@ public final class AppEnvironment: ObservableObject {
             }
             return targetUrl
         } catch {
+            try? fileManager.removeItem(at: stagingDir)
             return sourceUrl
         }
     }
@@ -271,16 +269,34 @@ public final class AppEnvironment: ObservableObject {
     }
 }
 
-@MainActor
-private final class RealtimeBackgroundTaskHolder {
-    var taskId: UIBackgroundTaskIdentifier = .invalid
+private final class RealtimeBackgroundTaskHolder: @unchecked Sendable {
+    private let lock = NSLock()
+    private var taskId: UIBackgroundTaskIdentifier = .invalid
     private var ended = false
 
+    func setTaskId(_ id: UIBackgroundTaskIdentifier) {
+        lock.lock()
+        if ended, id != .invalid {
+            lock.unlock()
+            UIApplication.shared.endBackgroundTask(id)
+            return
+        }
+        taskId = id
+        lock.unlock()
+    }
+
     func end() {
-        guard !ended, taskId != .invalid else { return }
+        lock.lock()
+        guard !ended else {
+            lock.unlock()
+            return
+        }
         ended = true
         let current = taskId
         taskId = .invalid
-        UIApplication.shared.endBackgroundTask(current)
+        lock.unlock()
+        if current != .invalid {
+            UIApplication.shared.endBackgroundTask(current)
+        }
     }
 }

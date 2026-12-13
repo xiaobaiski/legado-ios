@@ -4,6 +4,8 @@ import Foundation
 public enum BookshelfIntent: ViewIntent, Equatable {
     /// 视图初始化加载
     case onAppear
+    /// 强制重新加载书架与分组数据（外部同步/导入/退出阅读后）
+    case reload
     /// 下拉刷新书架与 WebDAV 实时同步
     case refresh
     /// 搜索过滤词更新

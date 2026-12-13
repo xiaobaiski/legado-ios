@@ -8,8 +8,10 @@ public struct CoverPageReaderView: View {
     let chapterIndex: Int
     let totalChapters: Int
     let prevChapterTailPage: ReaderPage?
+    let prevChapterTailLeftPage: ReaderPage?
     let prevChapterPageCount: Int
     let nextChapterHeadPage: ReaderPage?
+    let nextChapterSecondPage: ReaderPage?
     let nextChapterPageCount: Int
     let config: ReaderConfig
     let isDualPage: Bool
@@ -24,6 +26,7 @@ public struct CoverPageReaderView: View {
     @State private var dragOffset: CGFloat = 0
     @State private var activeDirection: Int = 0
     @State private var isAnimatingTurn = false
+    @State private var pendingTurnDirection = 0
     @State private var turnGeneration = 0
 
     public init(
@@ -33,8 +36,10 @@ public struct CoverPageReaderView: View {
         chapterIndex: Int,
         totalChapters: Int,
         prevChapterTailPage: ReaderPage? = nil,
+        prevChapterTailLeftPage: ReaderPage? = nil,
         prevChapterPageCount: Int = 0,
         nextChapterHeadPage: ReaderPage? = nil,
+        nextChapterSecondPage: ReaderPage? = nil,
         nextChapterPageCount: Int = 0,
         config: ReaderConfig,
         isDualPage: Bool,
@@ -51,8 +56,10 @@ public struct CoverPageReaderView: View {
         self.chapterIndex = chapterIndex
         self.totalChapters = totalChapters
         self.prevChapterTailPage = prevChapterTailPage
+        self.prevChapterTailLeftPage = prevChapterTailLeftPage
         self.prevChapterPageCount = prevChapterPageCount
         self.nextChapterHeadPage = nextChapterHeadPage
+        self.nextChapterSecondPage = nextChapterSecondPage
         self.nextChapterPageCount = nextChapterPageCount
         self.config = config
         self.isDualPage = isDualPage
@@ -84,14 +91,12 @@ public struct CoverPageReaderView: View {
         if nextIndex < pages.count {
             return spreadSpec(atLeftIndex: nextIndex, sourcePages: pages, totalPages: pages.count)
         }
-        if !isDualPage, let nextHead = nextChapterHeadPage {
-            return CoverSpreadSpec(
-                leftPage: nextHead,
-                rightPage: nil,
-                totalPages: max(nextChapterPageCount, 1),
-                isDualPage: false)
-        }
-        return nil
+        guard let nextHead = nextChapterHeadPage else { return nil }
+        return CoverSpreadSpec(
+            leftPage: nextHead,
+            rightPage: isDualPage ? nextChapterSecondPage : nil,
+            totalPages: max(nextChapterPageCount, 1),
+            isDualPage: isDualPage)
     }
 
     private var prevSpread: CoverSpreadSpec? {
@@ -102,14 +107,22 @@ public struct CoverPageReaderView: View {
         if alignedCurrentIndex > 0 {
             return spreadSpec(atLeftIndex: 0, sourcePages: pages, totalPages: pages.count)
         }
-        if !isDualPage, let prevTail = prevChapterTailPage {
+        guard let prevTail = prevChapterTailPage else { return nil }
+        if isDualPage {
+            let isEven = prevChapterPageCount % 2 == 0
+            let left = isEven ? (prevChapterTailLeftPage ?? prevTail) : prevTail
+            let right = (isEven && prevChapterTailLeftPage != nil) ? prevTail : nil
             return CoverSpreadSpec(
-                leftPage: prevTail,
-                rightPage: nil,
+                leftPage: left,
+                rightPage: right,
                 totalPages: max(prevChapterPageCount, 1),
-                isDualPage: false)
+                isDualPage: true)
         }
-        return nil
+        return CoverSpreadSpec(
+            leftPage: prevTail,
+            rightPage: nil,
+            totalPages: max(prevChapterPageCount, 1),
+            isDualPage: false)
     }
 
     private var canTurnForward: Bool {
@@ -136,7 +149,7 @@ public struct CoverPageReaderView: View {
                         handleCoverTap(xRatio: xRatio, yRatio: yRatio, width: width)
                     })
             .onLongPressGesture(minimumDuration: 0.55) {
-                if !isHUDVisible && !isAnimatingTurn && activeDirection == 0 {
+                if !isHUDVisible && !isAnimatingTurn && activeDirection == 0 && dragOffset == 0 {
                     onLongPress()
                 }
             }
@@ -150,6 +163,20 @@ public struct CoverPageReaderView: View {
                     })
         }
         .ignoresSafeArea()
+        .onChange(of: chapterIndex) { _, _ in
+            cancelAndResetTurnState()
+        }
+        .onChange(of: currentPageIndex) { _, _ in
+            cancelAndResetTurnState()
+        }
+        .onChange(of: isHUDVisible) { _, newValue in
+            if newValue {
+                cancelAndResetTurnState()
+            }
+        }
+        .onDisappear {
+            cancelAndResetTurnState()
+        }
     }
 }
 
@@ -201,6 +228,7 @@ private extension CoverPageReaderView {
                 totalPages: spec.totalPages,
                 totalChapters: totalChapters,
                 config: config)
+                .equatable()
         } else {
             ReaderPageView(
                 page: spec.leftPage,
@@ -263,10 +291,12 @@ private extension CoverPageReaderView {
 
         if activeDirection == 1, canTurnForward,
            translationX < -threshold || predictedX < -velocityThreshold {
-            commitAnimatedTurn(direction: 1, width: width)
+            turnGeneration += 1
+            commitAnimatedTurn(direction: 1, width: width, expectedGen: turnGeneration)
         } else if activeDirection == -1, canTurnBackward,
                   translationX > threshold || predictedX > velocityThreshold {
-            commitAnimatedTurn(direction: -1, width: width)
+            turnGeneration += 1
+            commitAnimatedTurn(direction: -1, width: width, expectedGen: turnGeneration)
         } else {
             if translationX < -threshold && !canTurnForward {
                 onBoundaryReached(true)
@@ -281,8 +311,8 @@ private extension CoverPageReaderView {
     }
 
     func handleCoverTap(xRatio: CGFloat, yRatio: CGFloat, width: CGFloat) {
-        guard !isAnimatingTurn, activeDirection == 0 else { return }
         if isHUDVisible {
+            cancelAndResetTurnState()
             onDismissHUD()
             return
         }
@@ -290,6 +320,25 @@ private extension CoverPageReaderView {
         if !config.tapToTurnPage && action != .toggleHUD {
             return
         }
+
+        if isAnimatingTurn {
+            let committedDir = finalizeInFlightTurn()
+            let crossedChapter = (committedDir == 1 && alignedCurrentIndex + pageStep >= pages.count)
+                || (committedDir == -1 && alignedCurrentIndex == 0)
+            if action == .nextPage && !crossedChapter {
+                onNextPage()
+            } else if action == .prevPage && !crossedChapter {
+                onPrevPage()
+            } else if action != .nextPage && action != .prevPage {
+                onTapLocation(xRatio, yRatio)
+            }
+            return
+        }
+
+        if activeDirection != 0 {
+            cancelAndResetTurnState()
+        }
+
         switch action {
         case .nextPage:
             if canTurnForward {
@@ -321,18 +370,21 @@ private extension CoverPageReaderView {
     }
 
     func triggerTapTurn(direction: Int, width: CGFloat) {
+        turnGeneration += 1
+        let expectedGen = turnGeneration
+        pendingTurnDirection = direction
         activeDirection = direction
         dragOffset = 0
         isAnimatingTurn = true
         DispatchQueue.main.async {
-            commitAnimatedTurn(direction: direction, width: width)
+            guard expectedGen == turnGeneration else { return }
+            commitAnimatedTurn(direction: direction, width: width, expectedGen: expectedGen)
         }
     }
 
-    func commitAnimatedTurn(direction: Int, width: CGFloat) {
+    func commitAnimatedTurn(direction: Int, width: CGFloat, expectedGen: Int) {
         isAnimatingTurn = true
-        turnGeneration += 1
-        let expectedGen = turnGeneration
+        pendingTurnDirection = direction
         let targetOffset = direction == 1 ? -width : width
         withAnimation(.timingCurve(0.22, 1.0, 0.36, 1.0, duration: 0.21)) {
             dragOffset = targetOffset
@@ -345,6 +397,7 @@ private extension CoverPageReaderView {
                 dragOffset = 0
                 activeDirection = 0
                 isAnimatingTurn = false
+                pendingTurnDirection = 0
                 if direction == 1 {
                     onNextPage()
                 } else {
@@ -352,6 +405,24 @@ private extension CoverPageReaderView {
                 }
             }
         }
+    }
+
+    @discardableResult
+    func finalizeInFlightTurn() -> Int {
+        let dir = pendingTurnDirection != 0 ? pendingTurnDirection : activeDirection
+        cancelAndResetTurnState()
+        if dir == 1 {
+            onNextPage()
+        } else if dir == -1 {
+            onPrevPage()
+        }
+        return dir
+    }
+
+    func cancelAndResetTurnState() {
+        turnGeneration += 1
+        pendingTurnDirection = 0
+        resetDragImmediate()
     }
 
     func resetDragImmediate() {

@@ -10,9 +10,10 @@ public final class BookDetailViewModel: BaseMVIViewModel<BookDetailState, BookDe
     private let bookRepository: BookRepository
     private let getBookmarksUseCase: GetBookmarksUseCase?
     private let deleteBookmarkUseCase: DeleteBookmarkUseCase?
-    nonisolated(unsafe) private var checkShelfTask: Task<Void, Never>?
     nonisolated(unsafe) private var detailLoadTask: Task<Void, Never>?
-    nonisolated(unsafe) private var shelfToggleTask: Task<Void, Never>?
+    nonisolated(unsafe) private var tocFilterTask: Task<Void, Never>?
+    private var shelfToggleTask: Task<Void, Never>?
+    private var isTogglingShelf = false
 
     public init(
         book: Book,
@@ -33,33 +34,22 @@ public final class BookDetailViewModel: BaseMVIViewModel<BookDetailState, BookDe
 
         super.init(initialState: BookDetailState(book: book))
 
-        checkShelfStatus()
         send(.loadDetail)
     }
 
     deinit {
-        checkShelfTask?.cancel()
         detailLoadTask?.cancel()
-        shelfToggleTask?.cancel()
-    }
-
-    private func checkShelfStatus() {
-        checkShelfTask?.cancel()
-        checkShelfTask = Task { [weak self] in
-            guard let self else { return }
-            let existing = try? await self.bookRepository.getBook(by: self.state.book.bookUrl)
-            guard !Task.isCancelled else { return }
-            let inShelf = existing != nil
-            self.updateState { state in
-                state.isInBookshelf = inShelf
-            }
-        }
+        tocFilterTask?.cancel()
+        // 有意不取消在途 shelfToggleTask，避免本地书籍移出书架并立即 dismiss 时删库/清缓存被中断
     }
 
     override public func send(_ intent: BookDetailIntent) {
         switch intent {
         case .loadDetail:
-            loadBookDetailAndToc()
+            loadBookDetailAndToc(forceRefresh: false)
+
+        case .refreshDetail:
+            loadBookDetailAndToc(forceRefresh: true)
 
         case .toggleBookshelf:
             toggleShelf()
@@ -77,21 +67,20 @@ public final class BookDetailViewModel: BaseMVIViewModel<BookDetailState, BookDe
             emitEffect(.hapticFeedback)
 
         case .closeToc:
-            updateState { $0.isTocPresented = false }
+            resetTocSearchAndClose()
 
         case .toggleTocReverse:
-            updateState { $0.isReverseToc.toggle() }
-            emitEffect(.hapticFeedback)
+            toggleTocReverseOrder()
 
         case let .updateTocSearch(text):
-            updateState { $0.tocSearchText = text }
+            scheduleTocSearchFilter(text)
 
         case let .selectChapter(chapter):
-            updateState { $0.isTocPresented = false }
+            resetTocSearchAndClose()
             emitEffect(.navigateToReader(chapterIndex: chapter.index))
 
         case let .selectBookmark(bookmark):
-            updateState { $0.isTocPresented = false }
+            resetTocSearchAndClose()
             emitEffect(.navigateToBookmark(chapterIndex: bookmark.chapterIndex, offset: bookmark.chapterPos))
 
         case let .deleteBookmark(id):
@@ -99,6 +88,84 @@ public final class BookDetailViewModel: BaseMVIViewModel<BookDetailState, BookDe
 
         default:
             break
+        }
+    }
+
+    private func resetTocSearchAndClose() {
+        tocFilterTask?.cancel()
+        let wasFiltered = !state.tocSearchText.isEmpty
+        let chapters = state.chapters
+        let isReverse = state.isReverseToc
+        updateState { state in
+            state.isTocPresented = false
+            state.tocSearchText = ""
+            if wasFiltered {
+                state.displayedChapters = BookDetailState.filterChapters(
+                    chapters,
+                    isReverse: isReverse,
+                    searchText: "")
+                state.tocRevision &+= 1
+            }
+        }
+    }
+
+    private func toggleTocReverseOrder() {
+        tocFilterTask?.cancel()
+        let nextReverse = !state.isReverseToc
+        let chapters = state.chapters
+        let query = state.tocSearchText
+
+        if query.isEmpty || chapters.count <= 400 {
+            let filtered = BookDetailState.filterChapters(chapters, isReverse: nextReverse, searchText: query)
+            updateState { state in
+                state.isReverseToc = nextReverse
+                state.displayedChapters = filtered
+                state.tocRevision &+= 1
+            }
+            emitEffect(.hapticFeedback)
+            return
+        }
+
+        updateState { $0.isReverseToc = nextReverse }
+        emitEffect(.hapticFeedback)
+        tocFilterTask = Task { [weak self] in
+            let filtered = await Task.detached(priority: .userInitiated) {
+                BookDetailState.filterChapters(chapters, isReverse: nextReverse, searchText: query)
+            }.value
+            guard let self, !Task.isCancelled else { return }
+            self.updateState { state in
+                state.displayedChapters = filtered
+                state.tocRevision &+= 1
+            }
+        }
+    }
+
+    private func scheduleTocSearchFilter(_ text: String) {
+        updateState { $0.tocSearchText = text }
+        tocFilterTask?.cancel()
+
+        let chapters = state.chapters
+        let isReverse = state.isReverseToc
+        if text.isEmpty {
+            let unfiltered = BookDetailState.filterChapters(chapters, isReverse: isReverse, searchText: "")
+            updateState { state in
+                state.displayedChapters = unfiltered
+                state.tocRevision &+= 1
+            }
+            return
+        }
+
+        tocFilterTask = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: 150_000_000)
+            guard !Task.isCancelled else { return }
+            let filtered = await Task.detached(priority: .userInitiated) {
+                BookDetailState.filterChapters(chapters, isReverse: isReverse, searchText: text)
+            }.value
+            guard let self, !Task.isCancelled else { return }
+            self.updateState { state in
+                state.displayedChapters = filtered
+                state.tocRevision &+= 1
+            }
         }
     }
 
@@ -113,7 +180,7 @@ public final class BookDetailViewModel: BaseMVIViewModel<BookDetailState, BookDe
         }
     }
 
-    private func loadBookDetailAndToc() {
+    private func loadBookDetailAndToc(forceRefresh: Bool) {
         detailLoadTask?.cancel()
         updateState { $0.isLoading = true }
 
@@ -121,10 +188,16 @@ public final class BookDetailViewModel: BaseMVIViewModel<BookDetailState, BookDe
             guard let self else { return }
             do {
                 let updatedBook = try await self.getBookDetailUseCase.execute(book: self.state.book)
-                let toc = try await self.getBookTocUseCase.execute(book: updatedBook, forceRefresh: true)
-                let finalBook = (try? await self.bookRepository.getBook(by: updatedBook.bookUrl)) ?? updatedBook
-                let inShelf = (try? await self.bookRepository.getBook(by: updatedBook.bookUrl)) != nil
+                let toc = try await self.getBookTocUseCase.execute(book: updatedBook, forceRefresh: forceRefresh)
+                let persistedBook = try? await self.bookRepository.getBook(by: updatedBook.bookUrl)
+                let finalBook = persistedBook ?? updatedBook
+                let inShelf = persistedBook != nil
                 let bookmarks = await self.fetchBookmarks(for: finalBook)
+                let isReverse = self.state.isReverseToc
+                let query = self.state.tocSearchText
+                let displayed = await Task.detached(priority: .userInitiated) {
+                    BookDetailState.filterChapters(toc, isReverse: isReverse, searchText: query)
+                }.value
                 guard !Task.isCancelled else { return }
 
                 self.updateState { state in
@@ -132,6 +205,8 @@ public final class BookDetailViewModel: BaseMVIViewModel<BookDetailState, BookDe
                     state.book = finalBook
                     state.isInBookshelf = inShelf
                     state.chapters = toc
+                    state.displayedChapters = displayed
+                    state.tocRevision &+= 1
                     state.bookmarks = bookmarks
                 }
             } catch {
@@ -151,26 +226,37 @@ public final class BookDetailViewModel: BaseMVIViewModel<BookDetailState, BookDe
     }
 
     private func toggleShelf() {
-        shelfToggleTask?.cancel()
+        guard !isTogglingShelf else { return }
+        isTogglingShelf = true
+        let bookSnapshot = state.book
+        let currentlyInShelf = state.isInBookshelf
+        let removeUseCase = removeBookFromShelfUseCase
+        let saveUseCase = saveBookToShelfUseCase
+
         shelfToggleTask = Task { [weak self] in
-            guard let self else { return }
+            defer { self?.isTogglingShelf = false }
             do {
-                if self.state.isInBookshelf {
-                    try await self.removeBookFromShelfUseCase.execute(bookUrl: self.state.book.bookUrl)
+                if currentlyInShelf {
+                    try await removeUseCase.execute(bookUrl: bookSnapshot.bookUrl)
+                    guard let self else { return }
                     self.updateState { state in
                         state.isInBookshelf = false
                     }
                     self.emitEffect(.showToast("已从书架移除"))
+                    self.emitEffect(.hapticFeedback)
+                    self.emitEffect(.didRemoveFromShelf(shouldDismiss: bookSnapshot.isLocalFile))
                 } else {
-                    try await self.saveBookToShelfUseCase.execute(self.state.book)
+                    try await saveUseCase.execute(bookSnapshot)
+                    guard let self else { return }
                     self.updateState { state in
                         state.isInBookshelf = true
                     }
                     self.emitEffect(.showToast("已成功加入书架"))
+                    self.emitEffect(.hapticFeedback)
+                    self.emitEffect(.didAddToShelf)
                 }
-                self.emitEffect(.hapticFeedback)
             } catch {
-                self.emitEffect(.showToast("操作失败: \(error.localizedDescription)"))
+                self?.emitEffect(.showToast("操作失败: \(error.localizedDescription)"))
             }
         }
     }

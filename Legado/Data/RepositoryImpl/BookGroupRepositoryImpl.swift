@@ -26,6 +26,26 @@ public actor BookGroupRepositoryImpl: BookGroupRepository {
         try modelContext.save()
     }
 
+    public func saveGroups(_ groups: [BookGroup]) throws {
+        guard !groups.isEmpty else { return }
+        let existing = try modelContext.fetch(FetchDescriptor<BookGroupEntity>())
+        var existingById = Dictionary(
+            existing.map { ($0.id, $0) },
+            uniquingKeysWith: { _, latest in latest })
+
+        for group in groups {
+            if let target = existingById[group.id] {
+                target.name = group.name
+                target.order = group.order
+            } else {
+                let entity = BookGroupEntity(from: group)
+                existingById[group.id] = entity
+                modelContext.insert(entity)
+            }
+        }
+        try modelContext.save()
+    }
+
     public func deleteGroup(id: String) throws {
         let predicate = #Predicate<BookGroupEntity> { $0.id == id }
         let descriptor = FetchDescriptor<BookGroupEntity>(predicate: predicate)

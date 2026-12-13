@@ -13,6 +13,12 @@ public enum ReaderIntent: ViewIntent, Equatable, Sendable {
     case jumpToPage(Int)
     /// 同步连续滚动模式下的当前阅读字符偏移
     case syncScrollOffset(Int)
+    /// 确认连续滚动视图已应用挂起的恢复偏移
+    case acknowledgeScrollRestore(chapterIndex: Int, offset: Int)
+    /// 保存一键净化规则并触发当前章节重新排版
+    case saveQuickPurifyRule(target: String, replacement: String)
+    /// 记录本次阅读时长统计
+    case recordReadingSession(durationSeconds: TimeInterval)
     /// 切换 HUD 唤出/隐藏
     case toggleHUD
     /// 隐藏 HUD

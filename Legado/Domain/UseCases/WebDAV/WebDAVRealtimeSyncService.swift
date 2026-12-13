@@ -24,6 +24,8 @@ public final class WebDAVRealtimeSyncService: ObservableObject {
     let rulesTimestampDefaults: UserDefaults
     let configProvider: @Sendable () -> WebDAVConfig?
     let backgroundTaskProvider: RealtimeBackgroundTaskStarter?
+    let syncCoordinator: WebDAVSyncCoordinator
+    private var restoreListenerId: UUID?
 
     public var onBookshelfUpdated: @MainActor () -> Void
     public var onRulesUpdated: @MainActor () -> Void
@@ -57,7 +59,8 @@ public final class WebDAVRealtimeSyncService: ObservableObject {
         },
         backgroundTaskProvider: RealtimeBackgroundTaskStarter? = nil,
         onBookshelfUpdated: @escaping @MainActor () -> Void = {},
-        onRulesUpdated: @escaping @MainActor () -> Void = {}) {
+        onRulesUpdated: @escaping @MainActor () -> Void = {},
+        syncCoordinator: WebDAVSyncCoordinator = .shared) {
         self.bookRepository = bookRepository
         self.backupUseCase = backupUseCase
         self.webDAVClient = webDAVClient
@@ -70,9 +73,16 @@ public final class WebDAVRealtimeSyncService: ObservableObject {
         self.backgroundTaskProvider = backgroundTaskProvider
         self.onBookshelfUpdated = onBookshelfUpdated
         self.onRulesUpdated = onRulesUpdated
+        self.syncCoordinator = syncCoordinator
+        self.restoreListenerId = syncCoordinator.registerRestoreListener { [weak self] targetKey, options, updatedAt in
+            self?.handleExternalRestoreCompleted(targetKey: targetKey, options: options, rulesUpdatedAt: updatedAt)
+        }
     }
 
     deinit {
+        if let restoreListenerId {
+            syncCoordinator.unregisterRestoreListener(id: restoreListenerId)
+        }
         progressDebounceTask?.cancel()
         activeProgressPushTask?.cancel()
         rulesDebounceTask?.cancel()
@@ -117,26 +127,34 @@ public final class WebDAVRealtimeSyncService: ObservableObject {
     /// 从云端拉取最新阅读进度并合并到本地书库（打开书籍或回前台时按需触发）
     @discardableResult
     public func pullLatestProgressIfNeeded(for targetBook: Book? = nil, force: Bool = false) async -> Book? {
-        guard let config = activeConfig(), config.syncOptions.realtimeSyncProgress else {
+        guard let config = activeConfig(),
+              config.syncOptions.realtimeSyncProgress,
+              !shouldThrottleGlobalPull(for: targetBook, force: force) else {
             return nil
-        }
-        if targetBook == nil && !force {
-            guard Date().timeIntervalSince(lastGlobalPullAt) >= globalPullCooldown else {
-                return nil
-            }
         }
 
         beginSyncCycle()
         defer { endSyncCycle() }
 
-        let remoteItems: [WebDAVBookProgress]
         do {
-            remoteItems = try await fetchRemoteProgressItemsStrict(config: config, allowBackupFallback: true)
+            return try await syncCoordinator.withExclusiveAccess(for: config) {
+                try await performPullProgress(config: config, targetBook: targetBook)
+            }
         } catch {
+            if WebDAVClient.isCancellationError(error) || Task.isCancelled {
+                return nil
+            }
             recordSyncFailure(error)
             return nil
         }
+    }
 
+    private func shouldThrottleGlobalPull(for targetBook: Book?, force: Bool) -> Bool {
+        targetBook == nil && !force && Date().timeIntervalSince(lastGlobalPullAt) < globalPullCooldown
+    }
+
+    private func performPullProgress(config: WebDAVConfig, targetBook: Book?) async throws -> Book? {
+        let remoteItems = try await fetchRemoteProgressItemsStrict(config: config, allowBackupFallback: true)
         if targetBook == nil {
             lastGlobalPullAt = Date()
         }
@@ -144,17 +162,20 @@ public final class WebDAVRealtimeSyncService: ObservableObject {
             clearSyncError()
             return nil
         }
-
-        guard let localBooks = try? await bookRepository.getBookshelf() else { return nil }
+        guard let localBooks = try? await bookRepository.getBookshelf() else {
+            return nil
+        }
         let updatedBooks = await applyRemoteProgressItems(remoteItems, to: localBooks)
-
         if !updatedBooks.isEmpty {
             recordSyncSuccess("已拉取 \(updatedBooks.count) 本书最新进度")
             onBookshelfUpdated()
         } else {
             clearSyncError()
         }
+        return findUpdatedTargetBook(targetBook, in: updatedBooks)
+    }
 
+    private func findUpdatedTargetBook(_ targetBook: Book?, in updatedBooks: [Book]) -> Book? {
         guard let targetBook else { return nil }
         return updatedBooks.first {
             WebDAVSyncHelper.findMatchingBook(
@@ -162,6 +183,33 @@ public final class WebDAVRealtimeSyncService: ObservableObject {
                 author: $0.author,
                 bookUrl: $0.bookUrl,
                 in: [targetBook]) != nil
+        }
+    }
+
+    private func handleExternalRestoreCompleted(
+        targetKey: String?,
+        options: WebDAVSyncOptions,
+        rulesUpdatedAt: Date?) {
+        if let targetKey {
+            guard let currentConfig = configProvider(),
+                  WebDAVSyncCoordinator.coordinatorKey(for: currentConfig) == targetKey else {
+                return
+            }
+        }
+        if options.syncProgress {
+            progressDebounceTask?.cancel()
+            progressDebounceTask = nil
+            activeProgressPushTask?.cancel()
+            pendingBooks.removeAll()
+        }
+        if options.syncRules {
+            rulesDebounceTask?.cancel()
+            rulesDebounceTask = nil
+            activeRulesPushTask?.cancel()
+            hasPendingRulesPush = false
+            if let rulesUpdatedAt {
+                localRulesUpdatedAt = rulesUpdatedAt
+            }
         }
     }
 }
@@ -242,8 +290,10 @@ extension WebDAVRealtimeSyncService {
                   let merged = WebDAVSyncHelper.mergeProgressItem(item, into: localMatch, preferRemote: false) else {
                 continue
             }
-            try? await bookRepository.saveBook(merged)
             updatedBooks.append(merged)
+        }
+        if !updatedBooks.isEmpty {
+            try? await bookRepository.saveBooks(updatedBooks)
         }
         return updatedBooks
     }
@@ -282,14 +332,25 @@ extension WebDAVRealtimeSyncService {
                 return
             }
 
-            let booksToPush = Array(pendingBooks.values)
-            pendingBooks.removeAll()
-
+            var pushedBooks: [Book] = []
             do {
-                try await uploadMergedProgressBatch(booksToPush, config: config)
-                recordSyncSuccess("已同步阅读进度（\(booksToPush.count) 本）")
+                try await syncCoordinator.withExclusiveAccess(for: config) {
+                    guard !Task.isCancelled, !pendingBooks.isEmpty else { return }
+                    let batch = Array(pendingBooks.values)
+                    pendingBooks.removeAll()
+                    pushedBooks = batch
+                    try await uploadMergedProgressBatch(batch, config: config)
+                }
+                if !pushedBooks.isEmpty {
+                    recordSyncSuccess("已同步阅读进度（\(pushedBooks.count) 本）")
+                }
             } catch {
-                requeueFailedBooks(booksToPush)
+                if !pushedBooks.isEmpty {
+                    requeueFailedBooks(pushedBooks)
+                }
+                if WebDAVClient.isCancellationError(error) || Task.isCancelled {
+                    break
+                }
                 recordSyncFailure(error)
                 break
             }

@@ -3,6 +3,7 @@ import UniformTypeIdentifiers
 
 /// 书架主视图：遵循 MVI 单向数据流与 iOS 18+ 原生液态玻璃美学
 public struct BookshelfView: View {
+    @Environment(\.colorScheme) private var colorScheme
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
     @EnvironmentObject private var environment: AppEnvironment
     @StateObject private var viewModel: BookshelfViewModel
@@ -10,6 +11,7 @@ public struct BookshelfView: View {
     @State private var selectedBookForDetail: Book?
     @State private var readerDestination: ReaderDestination?
     @State private var hapticTrigger = false
+    @State private var didInitialAppear = false
     @State private var isShowingAddGroupAlert = false
     @State private var isShowingFileImporter = false
     @State private var newGroupName = ""
@@ -30,7 +32,7 @@ public struct BookshelfView: View {
     }
 
     public var body: some View {
-        let displayedBooks = viewModel.state.filteredBooks
+        let displayedBooks = viewModel.state.displayedBooks
 
         return NavigationStack {
             ScrollView {
@@ -70,14 +72,18 @@ public struct BookshelfView: View {
                 await viewModel.refreshAsync()
             }
             .onAppear {
-                viewModel.send(.onAppear)
+                if !didInitialAppear {
+                    didInitialAppear = true
+                } else {
+                    viewModel.send(.onAppear)
+                }
                 consumeExternalImports()
             }
             .onReceive(environment.externalFileImportSubject) { _ in
                 consumeExternalImports()
             }
             .onReceive(environment.bookshelfRefreshSubject) { _ in
-                viewModel.send(.onAppear)
+                viewModel.send(.reload)
             }
             .sensoryFeedback(.impact(weight: .light), trigger: hapticTrigger)
             .navigationDestination(item: $selectedBookForDetail) { book in
@@ -85,7 +91,7 @@ public struct BookshelfView: View {
             }
             .fullScreenCover(
                 item: $readerDestination,
-                onDismiss: { viewModel.send(.onAppear) },
+                onDismiss: { viewModel.send(.reload) },
                 content: { dest in
                     ReaderView(viewModel: environment.makeReaderViewModel(
                         book: dest.book,
@@ -101,7 +107,7 @@ public struct BookshelfView: View {
                 VStack(spacing: 12) {
                     toastOverlay
                     if viewModel.state.isBatchMode {
-                        batchBarOverlay(displayedCount: displayedBooks.count)
+                        batchBarOverlay
                     }
                 }
             }
@@ -157,7 +163,7 @@ public struct BookshelfView: View {
                     viewModel.send(.batchRemoveSelected)
                 }
             } message: {
-                Text("确定将选中的 \(viewModel.state.selectedBookUrls.count) 本书从书架移出吗？本地书籍正文与封面将同步删除。")
+                Text("确定将选中的 \(viewModel.state.displayedSelectedCount) 本书从书架移出吗？本地书籍正文与封面将同步删除。")
             }
             .sheet(isPresented: $isShowingFileImporter) {
                 DocumentPickerView(
@@ -176,11 +182,12 @@ public struct BookshelfView: View {
             }
         }
     }
+}
 
-    // MARK: - Toolbar
+// MARK: - Toolbar, Groups, Content & Overlays
 
-    @ToolbarContentBuilder
-    private var toolbarItems: some ToolbarContent {
+private extension BookshelfView {
+    @ToolbarContentBuilder var toolbarItems: some ToolbarContent {
         ToolbarItem(placement: .topBarLeading) {
             HStack(spacing: 12) {
                 Button {
@@ -232,10 +239,9 @@ public struct BookshelfView: View {
         }
     }
 
-    // MARK: - Group Selector
-
-    private var groupSelectorSection: some View {
-        ScrollView(.horizontal, showsIndicators: false) {
+    var groupSelectorSection: some View {
+        let addStroke = colorScheme == .dark ? Color.white.opacity(0.18) : Color.primary.opacity(0.12)
+        return ScrollView(.horizontal, showsIndicators: false) {
             HStack(spacing: 8) {
                 ForEach(viewModel.state.groups, id: \.self) { group in
                     groupPillView(for: group)
@@ -251,17 +257,22 @@ public struct BookshelfView: View {
                         .padding(.vertical, 8)
                         .background(.ultraThinMaterial)
                         .clipShape(Capsule(style: .continuous))
-                        .overlay(Capsule(style: .continuous).stroke(Color.white.opacity(0.18), lineWidth: 0.5))
+                        .overlay(Capsule(style: .continuous).stroke(addStroke, lineWidth: 0.5))
                 }
                 .buttonStyle(.plain)
             }
         }
     }
 
-    private func groupPillView(for group: String) -> some View {
+    func groupPillView(for group: String) -> some View {
         let isSelected = viewModel.state.selectedGroup == group
-        let isCustom = viewModel.state.customGroups.contains(where: { $0.name == group })
         let customGroup = viewModel.state.customGroups.first(where: { $0.name == group })
+        let strokeColor: Color = {
+            if colorScheme == .dark {
+                return Color.white.opacity(isSelected ? 0.30 : 0.16)
+            }
+            return Color.primary.opacity(isSelected ? 0.20 : 0.10)
+        }()
 
         return Button {
             viewModel.send(.selectGroup(group))
@@ -275,11 +286,11 @@ public struct BookshelfView: View {
                 .clipShape(Capsule(style: .continuous))
                 .overlay(
                     Capsule(style: .continuous)
-                        .stroke(.white.opacity(isSelected ? 0.3 : 0.16), lineWidth: 0.5))
+                        .stroke(strokeColor, lineWidth: 0.5))
         }
         .buttonStyle(.plain)
         .contextMenu {
-            if isCustom, let customGroup {
+            if let customGroup {
                 Button(role: .destructive) {
                     viewModel.send(.deleteCustomGroup(id: customGroup.id))
                 } label: {
@@ -288,11 +299,7 @@ public struct BookshelfView: View {
             }
         }
     }
-}
 
-// MARK: - Books Content, Overlays & File Import
-
-private extension BookshelfView {
     func booksGridContent(books: [Book]) -> some View {
         let isWide = horizontalSizeClass == .regular
         let gridSpacing: CGFloat = isWide ? 20 : 14
@@ -307,6 +314,7 @@ private extension BookshelfView {
                         isBatchMode: viewModel.state.isBatchMode,
                         isSelected: viewModel.state.selectedBookUrls.contains(book.bookUrl),
                         allGroups: viewModel.state.groups,
+                        customGroups: viewModel.state.customGroupNames,
                         onTap: { viewModel.send(.didSelectBook(book)) },
                         onShowDetail: { viewModel.send(.openBookDetail(book)) },
                         onEditMetadata: {
@@ -333,6 +341,7 @@ private extension BookshelfView {
                     isBatchMode: viewModel.state.isBatchMode,
                     isSelected: viewModel.state.selectedBookUrls.contains(book.bookUrl),
                     allGroups: viewModel.state.groups,
+                    customGroups: viewModel.state.customGroupNames,
                     onTap: { viewModel.send(.didSelectBook(book)) },
                     onShowDetail: { viewModel.send(.openBookDetail(book)) },
                     onEditMetadata: {
@@ -396,21 +405,20 @@ private extension BookshelfView {
         .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
         .overlay(
             RoundedRectangle(cornerRadius: 16, style: .continuous)
-                .stroke(Color.white.opacity(0.25), lineWidth: 0.5))
+                .stroke(
+                    colorScheme == .dark ? Color.white.opacity(0.22) : Color.primary.opacity(0.10),
+                    lineWidth: 0.5))
         .shadow(color: .black.opacity(0.12), radius: 12, y: 4)
     }
 
-    func batchBarOverlay(displayedCount: Int) -> some View {
-        BookshelfBatchBar(
-            selectedCount: viewModel.state.selectedBookUrls.count,
-            isAllSelected: displayedCount > 0 && viewModel.state.selectedBookUrls.count == displayedCount,
+    var batchBarOverlay: some View {
+        let allSelected = viewModel.state.isAllDisplayedSelected
+        return BookshelfBatchBar(
+            selectedCount: viewModel.state.displayedSelectedCount,
+            isAllSelected: allSelected,
             customGroups: viewModel.state.customGroups,
             onToggleSelectAll: {
-                if viewModel.state.selectedBookUrls.count == displayedCount {
-                    viewModel.send(.deselectAll)
-                } else {
-                    viewModel.send(.selectAll)
-                }
+                viewModel.send(allSelected ? .deselectAll : .selectAll)
             },
             onBatchMove: { groupName in
                 viewModel.send(.batchMoveSelectedToGroup(groupName: groupName))
@@ -427,8 +435,7 @@ private extension BookshelfView {
             .transition(.move(edge: .bottom).combined(with: .opacity))
     }
 
-    @ViewBuilder
-    var toastOverlay: some View {
+    @ViewBuilder var toastOverlay: some View {
         if let toast = activeToast {
             Text(toast)
                 .font(.footnote.weight(.medium))

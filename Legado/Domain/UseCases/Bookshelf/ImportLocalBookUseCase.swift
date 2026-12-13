@@ -53,31 +53,35 @@ public final class ImportLocalBookUseCase: Sendable {
             throw LocalBookImportError.unsupportedFormat(ext)
         }
 
-        let fileData = try readSecurityScopedFile(at: fileUrl)
         let rawFileName = fileUrl.deletingPathExtension().lastPathComponent
         let cleanedTitle = cleanBookTitle(rawFileName)
 
         if ext == "epub" {
-            return try await importEpub(data: fileData, fallbackTitle: cleanedTitle)
+            return try await importEpub(from: fileUrl, fallbackTitle: cleanedTitle)
         }
-        return try await importPlainText(data: fileData, title: cleanedTitle)
+        return try await importPlainText(from: fileUrl, title: cleanedTitle)
     }
 
-    private func importEpub(data: Data, fallbackTitle: String) async throws -> Book {
-        let parsed = try EpubParser.parse(data: data, fallbackTitle: fallbackTitle)
-        let bookUrl = await resolveTargetBookUrl(
+    private func parseEpubFile(at fileUrl: URL, fallbackTitle: String) throws -> ParsedEpubBook {
+        let fileData = try readSecurityScopedFile(at: fileUrl)
+        return try EpubParser.parse(data: fileData, fallbackTitle: fallbackTitle)
+    }
+
+    private func importEpub(from fileUrl: URL, fallbackTitle: String) async throws -> Book {
+        var parsed = try parseEpubFile(at: fileUrl, fallbackTitle: fallbackTitle)
+        let target = await resolveTargetBook(
             name: parsed.title,
             author: parsed.author,
             chapterCount: parsed.chapters.count)
         let coverUrl = saveCoverImageIfPresent(
             data: parsed.coverData,
             ext: parsed.coverExtension,
-            bookUrl: bookUrl)
+            bookUrl: target.bookUrl)
 
-        let existing = try? await bookRepository.getBook(by: bookUrl)
+        let existing = target.existingBook
         let book = Book(
-            bookUrl: bookUrl,
-            tocUrl: bookUrl,
+            bookUrl: target.bookUrl,
+            tocUrl: target.bookUrl,
             origin: "local",
             originName: "本地 EPUB",
             name: parsed.title,
@@ -93,29 +97,46 @@ public final class ImportLocalBookUseCase: Sendable {
             totalChapterNum: parsed.chapters.count,
             groupName: existing?.groupName)
 
-        try await persistImportedBook(book: book, parsedChapters: parsed.chapters)
+        var chapters = parsed.chapters
+        parsed = ParsedEpubBook(
+            title: "",
+            author: "",
+            intro: nil,
+            coverData: nil,
+            coverExtension: "",
+            chapters: [],
+            totalWordCount: 0)
+        try await persistImportedBook(book: book, parsedChapters: &chapters, clearExistingCache: existing != nil)
         return book
     }
 
-    private func importPlainText(data: Data, title: String) async throws -> Book {
-        let content = CharsetDetector.decode(data: data)
-        guard !content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+    private func decodeTextFile(at fileUrl: URL) throws -> String {
+        let fileData = try readSecurityScopedFile(at: fileUrl)
+        return CharsetDetector.decode(data: fileData)
+    }
+
+    private func parsePlainTextFile(at fileUrl: URL) throws -> (chapters: [ParsedTxtChapter], wordCount: Int) {
+        let decodedText = try decodeTextFile(at: fileUrl)
+        guard !decodedText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
             throw LocalBookImportError.emptyContent
         }
-
-        let parsedChapters = TxtTocParser.parse(text: content)
+        let parsedChapters = TxtTocParser.parse(text: decodedText)
         guard !parsedChapters.isEmpty else {
             throw LocalBookImportError.emptyContent
         }
+        return (parsedChapters, decodedText.count)
+    }
 
-        let bookUrl = await resolveTargetBookUrl(
+    private func importPlainText(from fileUrl: URL, title: String) async throws -> Book {
+        var (parsedChapters, wordCount) = try parsePlainTextFile(at: fileUrl)
+        let target = await resolveTargetBook(
             name: title,
             author: "本地导入",
             chapterCount: parsedChapters.count)
-        let existing = try? await bookRepository.getBook(by: bookUrl)
+        let existing = target.existingBook
         let book = Book(
-            bookUrl: bookUrl,
-            tocUrl: bookUrl,
+            bookUrl: target.bookUrl,
+            tocUrl: target.bookUrl,
             origin: "local",
             originName: "本地书籍",
             name: title,
@@ -126,17 +147,20 @@ public final class ImportLocalBookUseCase: Sendable {
             durChapterIndex: min(existing?.durChapterIndex ?? 0, max(parsedChapters.count - 1, 0)),
             durChapterPos: existing?.durChapterPos ?? 0,
             durChapterTime: existing?.durChapterTime ?? 0,
-            wordCount: formatWordCount(content.count),
+            wordCount: formatWordCount(wordCount),
             totalChapterNum: parsedChapters.count,
             groupName: existing?.groupName)
 
-        try await persistImportedBook(book: book, parsedChapters: parsedChapters)
+        try await persistImportedBook(book: book, parsedChapters: &parsedChapters, clearExistingCache: existing != nil)
         return book
     }
 
-    private func resolveTargetBookUrl(name: String, author: String, chapterCount: Int) async -> String {
+    private func resolveTargetBook(
+        name: String,
+        author: String,
+        chapterCount: Int) async -> (bookUrl: String, existingBook: Book?) {
         guard let shelf = try? await bookRepository.getBookshelf() else {
-            return "local://\(UUID().uuidString)"
+            return ("local://\(UUID().uuidString)", nil)
         }
         let targetName = name.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         if let matched = shelf.first(where: {
@@ -145,18 +169,27 @@ public final class ImportLocalBookUseCase: Sendable {
                 WebDAVSyncHelper.authorsMatch($0.author, author) &&
                 ($0.totalChapterNum == 0 || abs($0.totalChapterNum - chapterCount) <= 2)
         }) {
-            return matched.bookUrl
+            return (matched.bookUrl, matched)
         }
-        return "local://\(UUID().uuidString)"
+        return ("local://\(UUID().uuidString)", nil)
     }
 
-    private func persistImportedBook(book: Book, parsedChapters: [ParsedTxtChapter]) async throws {
+    private func persistImportedBook(
+        book: Book,
+        parsedChapters: inout [ParsedTxtChapter],
+        clearExistingCache: Bool) async throws {
+        if clearExistingCache {
+            try? bookCacheRepository.clearBookCache(bookUrl: book.bookUrl)
+            BookCacheVersionRegistry.shared.bumpBook(bookUrl: book.bookUrl)
+        }
+
         let chapters = parsedChapters.map { parsed in
             Chapter(
                 url: "\(book.bookUrl)/\(parsed.index)",
                 title: parsed.title,
                 bookUrl: book.bookUrl,
-                index: parsed.index)
+                index: parsed.index,
+                isCached: true)
         }
 
         for parsed in parsedChapters {
@@ -165,6 +198,7 @@ public final class ImportLocalBookUseCase: Sendable {
                 index: parsed.index,
                 content: parsed.content)
         }
+        parsedChapters.removeAll(keepingCapacity: false)
 
         try await bookRepository.saveChapters(chapters, for: book.bookUrl)
         try await bookRepository.saveBook(book)

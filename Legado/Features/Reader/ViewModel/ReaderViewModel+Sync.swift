@@ -5,24 +5,51 @@ import UIKit
 
 extension ReaderViewModel {
     var currentScrollTargetOffset: Int {
-        pendingRestoreOffset ?? state.currentPage?.textRange.location ?? state.book.durChapterPos
+        if let pendingRestoreOffset {
+            return pendingRestoreOffset
+        }
+        if state.book.durChapterIndex == state.currentChapterIndex {
+            return state.book.durChapterPos
+        }
+        return state.currentPage?.textRange.location ?? 0
+    }
+
+    private var isScrollPresentationActive: Bool {
+        state.config.pageTurnMode == .scroll
+            || (state.isAutoPaging && state.config.autoPageMode == .smoothScroll)
     }
 
     func handleUpdateScreenBounds(_ rect: CGRect) {
         guard state.screenBounds != rect, rect.width > 50 else { return }
+        let hadRealBounds = state.screenBounds.width > 50
         updateState { $0.screenBounds = rect }
+        if !hadRealBounds {
+            performBoundsChangeRefresh()
+            return
+        }
+        boundsDebounceTask?.cancel()
+        boundsDebounceTask = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: 100_000_000)
+            guard let self, !Task.isCancelled else { return }
+            self.performBoundsChangeRefresh()
+        }
+    }
+
+    private func performBoundsChangeRefresh() {
         if state.isLoading {
             if !state.chapters.isEmpty {
+                let targetChapter = pendingLoadingChapterIndex ?? state.currentChapterIndex
                 loadChapterContent(
-                    chapterIndex: state.currentChapterIndex,
+                    chapterIndex: targetChapter,
                     targetPageIndex: pendingTargetPageIndex ?? 0,
                     targetOffset: pendingRestoreOffset,
                     persistProgress: pendingRestoreOffset == nil && (pendingTargetPageIndex ?? 0) > 0)
             }
         } else if state.pages.isEmpty {
             if !state.chapters.isEmpty {
+                let targetChapter = pendingLoadingChapterIndex ?? state.currentChapterIndex
                 loadChapterContent(
-                    chapterIndex: state.currentChapterIndex,
+                    chapterIndex: targetChapter,
                     targetPageIndex: pendingTargetPageIndex ?? 0,
                     targetOffset: pendingRestoreOffset,
                     persistProgress: false)
@@ -36,49 +63,9 @@ extension ReaderViewModel {
         loadTocTask?.cancel()
         loadTocTask = Task { [weak self] in
             guard let self else { return }
-            var book = self.state.book
-            if self.explicitInitialChapterIndex == nil,
-               let freshBook = try? await self.bookRepository.getBook(by: book.bookUrl) {
-                book = freshBook
-                self.pendingRestoreOffset = freshBook.durChapterPos > 0 ? freshBook.durChapterPos : nil
-                self.updateState { state in
-                    state.book = freshBook
-                    state.currentChapterIndex = freshBook.durChapterIndex
-                }
-            }
+            let book = await self.resolveStartupBook()
             guard !Task.isCancelled else { return }
-
-            let local = (try? await self.bookRepository.getChapters(for: book.bookUrl)) ?? []
-            guard !Task.isCancelled else { return }
-
-            var toc = local
-            if toc.isEmpty {
-                toc = (try? await self.getBookTocUseCase.execute(book: book)) ?? []
-                guard !Task.isCancelled else { return }
-            }
-
-            if toc.isEmpty, book.isLocalFile,
-               !self.getChapterContentUseCase.isChapterCached(bookUrl: book.bookUrl, index: 0) {
-                let message = "本机未找到该本地书籍的正文文件，请在本机重新导入或开启 WebDAV「本地书籍文件」同步恢复"
-                self.updateState { state in
-                    state.isLoading = false
-                    state.chapters = []
-                    state.pages = []
-                    state.toastMessage = message
-                }
-                self.emitEffect(.showToast(message))
-                return
-            }
-
-            if toc.isEmpty {
-                toc = [
-                    Chapter(
-                        url: "\(book.bookUrl)/0",
-                        title: book.durChapterTitle ?? "第一章 宿命之始",
-                        bookUrl: book.bookUrl,
-                        index: 0),
-                ]
-            }
+            guard let toc = await self.resolveInitialToc(for: book), !Task.isCancelled else { return }
 
             let rawChapter = self.explicitInitialChapterIndex ?? book.durChapterIndex
             let clampedChapter = min(max(rawChapter, 0), max(toc.count - 1, 0))
@@ -99,6 +86,53 @@ extension ReaderViewModel {
                 self.startRealtimeProgressPull(for: book)
             }
         }
+    }
+
+    private func resolveStartupBook() async -> Book {
+        var book = state.book
+        if explicitInitialChapterIndex == nil,
+           let freshBook = try? await bookRepository.getBook(by: book.bookUrl) {
+            book = freshBook
+            pendingRestoreOffset = freshBook.durChapterPos > 0 ? freshBook.durChapterPos : nil
+            updateState { state in
+                state.book = freshBook
+                state.currentChapterIndex = freshBook.durChapterIndex
+            }
+        }
+        return book
+    }
+
+    private func resolveInitialToc(for book: Book) async -> [Chapter]? {
+        let local = (try? await bookRepository.getChapters(for: book.bookUrl)) ?? []
+        guard !Task.isCancelled else { return nil }
+
+        var toc = local
+        if toc.isEmpty {
+            toc = (try? await getBookTocUseCase.execute(book: book)) ?? []
+            guard !Task.isCancelled else { return nil }
+        }
+        if toc.isEmpty, book.isLocalFile,
+           !getChapterContentUseCase.isChapterCached(bookUrl: book.bookUrl, index: 0) {
+            let message = "本机未找到该本地书籍的正文文件，请在本机重新导入或开启 WebDAV「本地书籍文件」同步恢复"
+            updateState { state in
+                state.isLoading = false
+                state.chapters = []
+                state.pages = []
+                state.toastMessage = message
+            }
+            emitEffect(.showToast(message))
+            return nil
+        }
+        if toc.isEmpty {
+            toc = [
+                Chapter(
+                    url: "\(book.bookUrl)/0",
+                    title: book.durChapterTitle ?? "第一章 宿命之始",
+                    bookUrl: book.bookUrl,
+                    index: 0),
+            ]
+        }
+        return toc
     }
 
     func startRealtimeProgressPull(for book: Book) {
@@ -138,9 +172,9 @@ extension ReaderViewModel {
     func repaginateCurrentChapter(debounceNanoseconds: UInt64 = 0) {
         if handleLoadingRepaginationIfNeeded() { return }
         guard let chapter = state.currentChapter else { return }
-        clearCachedAdjacentPagesForRepagination()
+        repaginateTask?.cancel()
 
-        let currentOffset = pendingRestoreOffset ?? state.currentPage?.textRange.location ?? 0
+        let currentOffset = pendingRestoreOffset ?? currentScrollTargetOffset
         let chapterIndex = state.currentChapterIndex
         let bookOrigin = state.book.origin
         let configSnapshot = state.config
@@ -188,25 +222,14 @@ extension ReaderViewModel {
     private func handleLoadingRepaginationIfNeeded() -> Bool {
         guard state.isLoading else { return false }
         if !state.chapters.isEmpty {
+            let targetChapter = pendingLoadingChapterIndex ?? state.currentChapterIndex
             loadChapterContent(
-                chapterIndex: state.currentChapterIndex,
+                chapterIndex: targetChapter,
                 targetPageIndex: pendingTargetPageIndex ?? 0,
                 targetOffset: pendingRestoreOffset,
                 persistProgress: pendingRestoreOffset == nil && (pendingTargetPageIndex ?? 0) > 0)
         }
         return true
-    }
-
-    private func clearCachedAdjacentPagesForRepagination() {
-        repaginateTask?.cancel()
-        prepaginateTask?.cancel()
-        paginatedChapterCache.removeAll()
-        updateState {
-            $0.prevChapterTailPage = nil
-            $0.prevChapterPageCount = 0
-            $0.nextChapterHeadPage = nil
-            $0.nextChapterPageCount = 0
-        }
     }
 
     private func applyRepaginatedEntry(
@@ -216,6 +239,8 @@ extension ReaderViewModel {
         bounds: CGRect,
         config: ReaderConfig) {
         let chapterIndex = cacheKey.chapterIndex
+        prepaginateTask?.cancel()
+        paginatedChapterCache.removeAll()
         storeCachedEntry(entry, forKey: cacheKey)
         let preservedPage = Self.pageIndex(forOffset: preservedOffset, in: entry.pages)
         let previews = adjacentPreviews(around: chapterIndex, bounds: bounds, config: config)
@@ -225,23 +250,28 @@ extension ReaderViewModel {
             state.currentPageIndex = preservedPage
             state.contentRevision += 1
             state.prevChapterTailPage = previews.prevTailPage
+            state.prevChapterTailLeftPage = previews.prevTailLeftPage
             state.prevChapterPageCount = previews.prevPageCount
             state.nextChapterHeadPage = previews.nextHeadPage
+            state.nextChapterSecondPage = previews.nextSecondPage
             state.nextChapterPageCount = previews.nextPageCount
         }
-        if state.screenBounds.width > 50 {
+        if state.screenBounds.width > 50, !isScrollPresentationActive {
             pendingRestoreOffset = nil
             pendingTargetPageIndex = nil
         }
-        let newOffset = state.currentPage?.textRange.location ?? 0
-        if newOffset != state.book.durChapterPos {
-            saveReadingProgress(immediate: false)
+        if !isScrollPresentationActive {
+            let newOffset = state.currentPage?.textRange.location ?? 0
+            if newOffset != state.book.durChapterPos {
+                saveReadingProgress(immediate: false)
+            }
         }
         warmNeighborPages()
         prepaginateAdjacentChapters(around: chapterIndex)
     }
 
     func applyLoadedPages(_ batch: LoadedPagesBatch) {
+        pendingLoadingChapterIndex = nil
         let safePageIndex = Self.resolveTargetPageIndex(
             targetOffset: batch.targetOffset,
             targetPageIndex: batch.targetPageIndex,
@@ -254,7 +284,9 @@ extension ReaderViewModel {
         var bookToPersist: Book?
         if shouldPersistNow, !batch.pages.isEmpty, state.chapters.indices.contains(batch.chapterIndex) {
             let chapter = state.chapters[batch.chapterIndex]
-            let targetPos = safePageIndex < batch.pages.count ? batch.pages[safePageIndex].textRange.location : 0
+            let fallbackPos = safePageIndex < batch.pages.count ? batch.pages[safePageIndex].textRange.location : 0
+            let maxLen = max((batch.fullText as NSString).length - 1, 0)
+            let targetPos = batch.targetOffset.map { min(max($0, 0), maxLen) } ?? fallbackPos
             var updated = state.book
             updated.durChapterIndex = batch.chapterIndex
             updated.durChapterPos = targetPos
@@ -270,22 +302,35 @@ extension ReaderViewModel {
             state.chapterFullText = batch.fullText
             state.currentPageIndex = safePageIndex
             state.contentRevision += 1
+            state.scrollRestoreToken += 1
             state.prevChapterTailPage = previews.prevTailPage
+            state.prevChapterTailLeftPage = previews.prevTailLeftPage
             state.prevChapterPageCount = previews.prevPageCount
             state.nextChapterHeadPage = previews.nextHeadPage
+            state.nextChapterSecondPage = previews.nextSecondPage
             state.nextChapterPageCount = previews.nextPageCount
             if let bookToPersist {
                 state.book = bookToPersist
             }
         }
         if batch.hasRealBounds && state.currentChapterIndex == batch.chapterIndex {
-            pendingRestoreOffset = nil
             pendingTargetPageIndex = nil
+            if !isScrollPresentationActive {
+                pendingRestoreOffset = nil
+            }
         }
         if let bookToPersist {
             scheduleProgressPersistence(for: bookToPersist, immediate: true)
         }
         warmNeighborPages()
+    }
+
+    func handleAcknowledgeScrollRestore(chapterIndex: Int, offset: Int) {
+        guard state.currentChapterIndex == chapterIndex else { return }
+        if pendingRestoreOffset == nil || pendingRestoreOffset == offset {
+            pendingRestoreOffset = nil
+            pendingTargetPageIndex = nil
+        }
     }
 
     static func resolveTargetPageIndex(
@@ -322,6 +367,8 @@ extension ReaderViewModel {
     func handleSyncScrollOffset(_ offset: Int) {
         guard !state.pages.isEmpty, let chapter = state.currentChapter else { return }
         navigationGeneration += 1
+        pendingRestoreOffset = nil
+        pendingTargetPageIndex = nil
         let clampedOffset = max(offset, 0)
         let pageIdx = Self.pageIndex(forOffset: clampedOffset, in: state.pages)
         var updated = state.book
@@ -343,136 +390,5 @@ extension ReaderViewModel {
             guard !Task.isCancelled, let latestBook = self?.state.book else { return }
             try? await repository.saveBook(latestBook)
         }
-    }
-
-    func applyNewConfig(_ newConfig: ReaderConfig, triggerHaptic: Bool = false) {
-        let oldConfig = state.config
-        updateState { $0.config = newConfig }
-        realtimeSyncService?.noteLocalRulesModified()
-
-        if triggerHaptic {
-            configSaveTask?.cancel()
-            configSaveTask = nil
-            ReaderConfigStore.save(newConfig)
-            realtimeSyncService?.scheduleRulesPush()
-        } else {
-            configSaveTask?.cancel()
-            let syncService = realtimeSyncService
-            configSaveTask = Task { @MainActor [weak self] in
-                try? await Task.sleep(nanoseconds: 250_000_000)
-                guard let self, !Task.isCancelled else { return }
-                ReaderConfigStore.save(self.state.config)
-                syncService?.scheduleRulesPush()
-            }
-        }
-
-        if newConfig.requiresRepagination(comparedTo: oldConfig) {
-            repaginateCurrentChapter(debounceNanoseconds: triggerHaptic ? 0 : 45_000_000)
-        }
-        if triggerHaptic {
-            emitHapticIfEnabled()
-        }
-    }
-
-    func flushRealtimeProgressSync() {
-        if configSaveTask != nil {
-            configSaveTask?.cancel()
-            configSaveTask = nil
-            ReaderConfigStore.save(state.config)
-        }
-        scrollSaveTask?.cancel()
-        scrollSaveTask = nil
-        progressSaveTask?.cancel()
-        progressSaveTask = nil
-        if !state.pages.isEmpty, state.currentChapter != nil {
-            let repository = bookRepository
-            let latestBook = state.book
-            Task {
-                try? await repository.saveBook(latestBook)
-            }
-        }
-        realtimeSyncService?.flushPendingProgressPush()
-        realtimeSyncService?.flushPendingRulesPush()
-    }
-
-    func emitHapticIfEnabled() {
-        if state.config.isHapticEnabled {
-            emitEffect(.hapticFeedback)
-        }
-    }
-
-    func applyInChapterPageChange(to pageIndex: Int) {
-        guard state.pages.indices.contains(pageIndex), let chapter = state.currentChapter else { return }
-        var updated = state.book
-        updated.durChapterIndex = state.currentChapterIndex
-        updated.durChapterPos = state.pages[pageIndex].textRange.location
-        updated.durChapterTitle = chapter.title
-        updated.durChapterTime = Int64(Date().timeIntervalSince1970 * 1000)
-
-        updateState {
-            $0.currentPageIndex = pageIndex
-            $0.book = updated
-        }
-        scheduleProgressPersistence(for: updated, immediate: false)
-        warmNeighborPages()
-    }
-
-    func saveReadingProgress(immediate: Bool = true) {
-        guard !state.pages.isEmpty, let chapter = state.currentChapter else { return }
-        var updated = state.book
-        updated.durChapterIndex = state.currentChapterIndex
-        updated.durChapterPos = state.currentPage?.textRange.location ?? 0
-        updated.durChapterTitle = chapter.title
-        updated.durChapterTime = Int64(Date().timeIntervalSince1970 * 1000)
-
-        updateState { $0.book = updated }
-        scheduleProgressPersistence(for: updated, immediate: immediate)
-    }
-
-    func scheduleProgressPersistence(for book: Book, immediate: Bool) {
-        scrollSaveTask?.cancel()
-        scrollSaveTask = nil
-        realtimeSyncService?.scheduleProgressPush(book: book)
-        let repository = bookRepository
-
-        if immediate {
-            progressSaveTask?.cancel()
-            progressSaveTask = nil
-            Task {
-                try? await repository.saveBook(book)
-            }
-            return
-        }
-
-        progressSaveTask?.cancel()
-        progressSaveTask = Task { [weak self] in
-            try? await Task.sleep(nanoseconds: 350_000_000)
-            guard let self, !Task.isCancelled else { return }
-            let latestBook = self.state.book
-            try? await repository.saveBook(latestBook)
-        }
-    }
-}
-
-struct ChapterPaginationInput: @unchecked Sendable {
-    let engine: TextLayoutEngine
-    let chapterTitle: String
-    let content: String
-    let chapterIndex: Int
-    let bounds: CGRect
-    let config: ReaderConfig
-    let bookName: String
-    let bookOrigin: String
-
-    func withContent(_ newContent: String) -> ChapterPaginationInput {
-        ChapterPaginationInput(
-            engine: engine,
-            chapterTitle: chapterTitle,
-            content: newContent,
-            chapterIndex: chapterIndex,
-            bounds: bounds,
-            config: config,
-            bookName: bookName,
-            bookOrigin: bookOrigin)
     }
 }

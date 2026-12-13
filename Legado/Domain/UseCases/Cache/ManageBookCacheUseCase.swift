@@ -16,11 +16,13 @@ public final class ManageBookCacheUseCase: Sendable {
     /// 清空指定书籍的缓存
     public func clearBookCache(bookUrl: String) throws {
         try bookCacheRepository.clearBookCache(bookUrl: bookUrl)
+        BookCacheVersionRegistry.shared.bumpBook(bookUrl: bookUrl)
     }
 
     /// 清空所有书籍的本地章节正文与缓存
     public func clearAllCache() throws {
         try bookCacheRepository.clearAllCache()
+        BookCacheVersionRegistry.shared.bumpNonLocalAll()
     }
 
     /// 计算所有书籍占用的总缓存大小

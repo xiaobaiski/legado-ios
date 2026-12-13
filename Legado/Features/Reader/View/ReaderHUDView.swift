@@ -2,6 +2,7 @@ import SwiftUI
 
 /// 阅读器液态玻璃控制面板 (HUD Overlay)
 public struct ReaderHUDView: View {
+    @Environment(\.colorScheme) private var colorScheme
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
     @State private var draggingChapterIndex: Double?
 
@@ -181,7 +182,7 @@ private extension ReaderHUDView {
         .background(.ultraThinMaterial)
         .overlay(alignment: .bottom) {
             Rectangle()
-                .fill(.white.opacity(0.15))
+                .fill(colorScheme == .dark ? Color.white.opacity(0.15) : Color.primary.opacity(0.10))
                 .frame(height: 0.5)
         }
     }
@@ -208,7 +209,7 @@ private extension ReaderHUDView {
                 .frame(width: 36, height: 36)
                 .background(.ultraThinMaterial)
                 .clipShape(Circle())
-                .overlay(Circle().stroke(.white.opacity(0.2), lineWidth: 0.5))
+                .overlay(Circle().stroke(glassStrokeColor, lineWidth: 0.5))
         }
     }
 
@@ -223,8 +224,12 @@ private extension ReaderHUDView {
                 .frame(width: 36, height: 36)
                 .background(.ultraThinMaterial)
                 .clipShape(Circle())
-                .overlay(Circle().stroke(.white.opacity(0.2), lineWidth: 0.5))
+                .overlay(Circle().stroke(glassStrokeColor, lineWidth: 0.5))
         }
+    }
+
+    var glassStrokeColor: Color {
+        colorScheme == .dark ? Color.white.opacity(0.15) : Color.white.opacity(0.35)
     }
 
     var bottomControlBar: some View {
@@ -306,7 +311,7 @@ private extension ReaderHUDView {
         .clipShape(RoundedRectangle(cornerRadius: 20, style: .continuous))
         .overlay(
             RoundedRectangle(cornerRadius: 20, style: .continuous)
-                .stroke(.white.opacity(0.18), lineWidth: 0.5))
+                .stroke(glassStrokeColor, lineWidth: 0.5))
         .shadow(color: .black.opacity(0.12), radius: 10, y: 5)
     }
 

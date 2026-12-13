@@ -60,7 +60,10 @@ public final class BookshelfViewModel: BaseMVIViewModel<BookshelfState, Bookshel
     override public func send(_ intent: BookshelfIntent) {
         switch intent {
         case .onAppear:
-            loadData()
+            loadData(force: false)
+
+        case .reload:
+            loadData(force: true)
 
         case .refresh:
             refreshUpdates()
@@ -155,7 +158,7 @@ public final class BookshelfViewModel: BaseMVIViewModel<BookshelfState, Bookshel
             emitEffect(.hapticFeedback)
 
         case .selectAll:
-            updateState { $0.selectedBookUrls = Set($0.filteredBooks.map(\.bookUrl)) }
+            updateState { $0.selectedBookUrls = Set($0.displayedBooks.map(\.bookUrl)) }
             emitEffect(.hapticFeedback)
 
         case .deselectAll:
@@ -189,12 +192,20 @@ public final class BookshelfViewModel: BaseMVIViewModel<BookshelfState, Bookshel
         }
     }
 
-    func loadData() {
+    func loadData(force: Bool = false) {
+        if !force, loadTask != nil {
+            return
+        }
         loadTask?.cancel()
         updateState { $0.isLoading = true }
 
         loadTask = Task { [weak self] in
             guard let self else { return }
+            defer {
+                if !Task.isCancelled {
+                    self.loadTask = nil
+                }
+            }
             do {
                 let books = try await self.getBookshelfUseCase.execute()
                 let customGroups = (try? await self.getBookGroupsUseCase?.execute()) ?? []
@@ -235,6 +246,7 @@ public final class BookshelfViewModel: BaseMVIViewModel<BookshelfState, Bookshel
             do {
                 _ = await self.realtimeSyncService?.pullLatestProgressIfNeeded(force: true)
                 _ = await self.realtimeSyncService?.pullLatestRulesIfNeeded(force: true)
+                guard !Task.isCancelled else { return }
                 let currentBooks = try await self.getBookshelfUseCase.execute()
                 let customGroups = (try? await self.getBookGroupsUseCase?.execute()) ?? []
                 guard !Task.isCancelled else { return }
@@ -264,11 +276,14 @@ public final class BookshelfViewModel: BaseMVIViewModel<BookshelfState, Bookshel
             guard let self else { return }
             do {
                 try await self.removeBookFromShelfUseCase.execute(bookUrl: bookUrl)
+                guard !Task.isCancelled else { return }
                 let books = try await self.getBookshelfUseCase.execute()
+                guard !Task.isCancelled else { return }
                 self.updateState { $0.books = books }
                 self.emitEffect(.showToast("已从书架移出"))
                 self.emitEffect(.hapticFeedback)
             } catch {
+                guard !Task.isCancelled else { return }
                 self.emitEffect(.showToast("移除失败: \(error.localizedDescription)"))
             }
         }

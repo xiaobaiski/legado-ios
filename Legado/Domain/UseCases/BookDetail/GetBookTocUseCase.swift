@@ -24,48 +24,69 @@ public final class GetBookTocUseCase: Sendable {
     }
 
     private func resplitTxtChaptersIfPossible(book: Book, existing: [Chapter]) async throws -> [Chapter]? {
-        var combinedSections: [String] = []
-        combinedSections.reserveCapacity(existing.count)
-        for chapter in existing {
-            guard let body = bookCacheRepository.getCachedChapterContent(
-                bookUrl: book.bookUrl,
-                index: chapter.index) else {
-                continue
-            }
-            let trimmedBody = body.trimmingCharacters(in: .whitespacesAndNewlines)
-            let isDefaultChunk = chapter.title.hasPrefix("第 ") && chapter.title.hasSuffix(" 节")
-            let isGenericTitle = chapter.title == "正文" || chapter.title == "前言"
-            if isDefaultChunk || isGenericTitle || trimmedBody.hasPrefix(chapter.title) {
-                combinedSections.append(body)
-            } else {
-                combinedSections.append("\(chapter.title)\n\(body)")
-            }
-        }
-        let fullText = combinedSections.joined(separator: "\n")
+        let fullText = combineCachedChapterText(bookUrl: book.bookUrl, existing: existing)
         guard !fullText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
             return nil
         }
 
         let reparsed = TxtTocParser.parse(text: fullText)
-        guard !reparsed.isEmpty else { return nil }
-        guard reparsed.count != existing.count ||
-            zip(reparsed, existing).contains(where: { $0.title != $1.title }) else {
+        guard !reparsed.isEmpty, shouldApplyResplit(reparsed: reparsed, existing: existing) else {
             return nil
         }
+        return try await persistResplitChapters(reparsed, for: book)
+    }
 
+    private func combineCachedChapterText(bookUrl: String, existing: [Chapter]) -> String {
+        var sections: [String] = []
+        sections.reserveCapacity(existing.count)
+        for chapter in existing {
+            guard let body = bookCacheRepository.getCachedChapterContent(
+                bookUrl: bookUrl,
+                index: chapter.index) else {
+                continue
+            }
+            if shouldKeepBodyWithoutPrependingTitle(title: chapter.title, body: body) {
+                sections.append(body)
+            } else {
+                sections.append("\(chapter.title)\n\(body)")
+            }
+        }
+        return sections.joined(separator: "\n")
+    }
+
+    private func shouldKeepBodyWithoutPrependingTitle(title: String, body: String) -> Bool {
+        let trimmedBody = body.trimmingCharacters(in: .whitespacesAndNewlines)
+        let isDefaultChunk = title.hasPrefix("第 ") && title.hasSuffix(" 节")
+        let isGenericTitle = title == "正文" || title == "前言"
+        return isDefaultChunk || isGenericTitle || trimmedBody.hasPrefix(title)
+    }
+
+    private func shouldApplyResplit(reparsed: [ParsedTxtChapter], existing: [Chapter]) -> Bool {
+        reparsed.count != existing.count
+            || zip(reparsed, existing).contains(where: { $0.title != $1.title })
+    }
+
+    private func persistResplitChapters(_ reparsed: [ParsedTxtChapter], for book: Book) async throws -> [Chapter] {
         try? bookCacheRepository.clearBookCache(bookUrl: book.bookUrl)
+        BookCacheVersionRegistry.shared.bumpBook(bookUrl: book.bookUrl)
+
         let chapters = reparsed.map { item in
             Chapter(
                 url: "\(book.bookUrl)/\(item.index)",
                 title: item.title,
                 bookUrl: book.bookUrl,
-                index: item.index)
+                index: item.index,
+                isCached: true)
         }
         for item in reparsed {
             try bookCacheRepository.saveChapterContent(bookUrl: book.bookUrl, index: item.index, content: item.content)
         }
         try await bookRepository.saveChapters(chapters, for: book.bookUrl)
+        try await bookRepository.saveBook(updatedBookMetadata(book, chapters: chapters))
+        return chapters
+    }
 
+    private func updatedBookMetadata(_ book: Book, chapters: [Chapter]) -> Book {
         var updatedBook = book
         updatedBook.totalChapterNum = chapters.count
         updatedBook.latestChapterTitle = chapters.last?.title
@@ -76,7 +97,6 @@ public final class GetBookTocUseCase: Sendable {
             updatedBook.durChapterPos = 0
             updatedBook.durChapterTitle = chapters.first?.title
         }
-        try await bookRepository.saveBook(updatedBook)
-        return chapters
+        return updatedBook
     }
 }

@@ -193,7 +193,11 @@ public struct ReplaceRule: Identifiable, Codable, Equatable, Sendable {
     private static let scopeSeparators = CharacterSet(charactersIn: ",，;\n")
 
     private static func splitScopeTokens(_ raw: String) -> [String] {
-        raw.components(separatedBy: scopeSeparators)
+        if raw.rangeOfCharacter(from: scopeSeparators) == nil {
+            let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            return trimmed.isEmpty ? [] : [trimmed]
+        }
+        return raw.components(separatedBy: scopeSeparators)
             .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
             .filter { !$0.isEmpty }
     }

@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 
 /// 备份至 WebDAV 云端存储用例（支持按进度/规则/本地书籍文件独立选择性同步）
@@ -11,6 +12,7 @@ public final class BackupToWebDAVUseCase: @unchecked Sendable {
     private let txtTocRuleStore: TxtTocRuleStore
     private let readRecordStore: ReadRecordStore
     private let readerConfigExporter: @Sendable () -> String?
+    private let syncCoordinator: WebDAVSyncCoordinator
 
     public init(
         bookRepository: BookRepository,
@@ -21,7 +23,8 @@ public final class BackupToWebDAVUseCase: @unchecked Sendable {
         replaceRuleStore: ReplaceRuleStore = .shared,
         txtTocRuleStore: TxtTocRuleStore = .shared,
         readRecordStore: ReadRecordStore = .shared,
-        readerConfigExporter: @escaping @Sendable () -> String? = { ReaderConfigStore.exportJSON() }) {
+        readerConfigExporter: @escaping @Sendable () -> String? = { ReaderConfigStore.exportJSON() },
+        syncCoordinator: WebDAVSyncCoordinator = .shared) {
         self.bookRepository = bookRepository
         self.bookmarkRepository = bookmarkRepository
         self.bookCacheRepository = bookCacheRepository
@@ -31,6 +34,7 @@ public final class BackupToWebDAVUseCase: @unchecked Sendable {
         self.txtTocRuleStore = txtTocRuleStore
         self.readRecordStore = readRecordStore
         self.readerConfigExporter = readerConfigExporter
+        self.syncCoordinator = syncCoordinator
     }
 
     /// 生成完整备份数据包 Bundle
@@ -42,7 +46,7 @@ public final class BackupToWebDAVUseCase: @unchecked Sendable {
         let bookmarks = try await loadBookmarks()
         let groups = (try? await bookGroupRepository?.getGroups()) ?? []
         let configJson = readerConfigExporter()
-        let appVersion = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.4.2"
+        let appVersion = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.4.3"
 
         return WebDAVBackupBundle(
             version: 2,
@@ -78,24 +82,52 @@ public final class BackupToWebDAVUseCase: @unchecked Sendable {
             throw WebDAVError.serverError(statusCode: 400, message: "请至少选择一项需要备份的内容")
         }
 
+        return try await syncCoordinator.withExclusiveAccess(for: config) {
+            try await executeSerialized(config: config, options: options)
+        }
+    }
+}
+
+// MARK: - Private Helpers
+
+private extension BackupToWebDAVUseCase {
+    func executeSerialized(
+        config: WebDAVConfig,
+        options: WebDAVSyncOptions) async throws -> WebDAVBackupSummary {
+        try await webDAVClient.createDirectoryIfNeeded(config: config)
+
         let isFullBackup = options.syncProgress && options.syncRules && options.syncBookFiles
-        let remoteBundle = isFullBackup ? nil : try await fetchExistingRemoteBundle(config: config)
+        let remoteBundle: WebDAVBackupBundle?
+        if isFullBackup {
+            remoteBundle = try? await fetchExistingRemoteBundle(config: config)
+        } else {
+            remoteBundle = try await fetchExistingRemoteBundle(config: config)
+        }
+
         let localBooks = try await bookRepository.getBookshelf()
-        let uploadedFiles = options.syncBookFiles
-            ? try await uploadBookArchives(books: localBooks, config: config)
-            : (entries: [WebDAVBookFileEntry](), uploadedBytes: 0)
+        let archiveOutcome = options.syncBookFiles
+            ? try await uploadBookArchives(
+                books: localBooks,
+                existingEntries: remoteBundle?.bookFiles,
+                config: config)
+            : ArchiveUploadOutcome(
+                entriesForBundle: [],
+                uploadedCount: 0,
+                skippedUnchangedCount: 0,
+                uploadedBytes: 0)
 
         let bundle = try await buildMergedBundle(
             localBooks: localBooks,
             options: options,
             remoteBundle: remoteBundle,
-            uploadedEntries: uploadedFiles.entries)
+            bookFileEntries: archiveOutcome.entriesForBundle)
         let data = try exportBackupJsonData(bundle: bundle)
 
         try await webDAVClient.upload(
             data: data,
             filename: "legado_backup.json",
-            config: config)
+            config: config,
+            ensureDirectory: false)
 
         if options.syncProgress {
             try await uploadProgressSnapshot(books: localBooks, config: config)
@@ -108,14 +140,9 @@ public final class BackupToWebDAVUseCase: @unchecked Sendable {
             bundle: bundle,
             options: options,
             jsonSize: data.count,
-            archiveBytes: uploadedFiles.uploadedBytes,
-            uploadedBookFileCount: uploadedFiles.entries.count)
+            archiveOutcome: archiveOutcome)
     }
-}
 
-// MARK: - Private Helpers
-
-private extension BackupToWebDAVUseCase {
     func loadBookmarks() async throws -> [Bookmark] {
         guard let bookmarkRepository else { return [] }
         return try await bookmarkRepository.getAllBookmarks()
@@ -125,7 +152,9 @@ private extension BackupToWebDAVUseCase {
         let data: Data
         do {
             data = try await webDAVClient.download(filename: "legado_backup.json", config: config)
-        } catch WebDAVError.notFound {
+        } catch WebDAVError.notFound, WebDAVError.forbidden {
+            return nil
+        } catch let WebDAVError.serverError(statusCode, _) where statusCode == 409 {
             return nil
         }
         let decoder = JSONDecoder()
@@ -146,7 +175,9 @@ private extension BackupToWebDAVUseCase {
                 throw WebDAVError.serverError(statusCode: 500, message: "云端进度文件解析失败，已中止覆盖写入")
             }
             remoteItems = existing.items
-        } catch WebDAVError.notFound {
+        } catch WebDAVError.notFound, WebDAVError.forbidden {
+            remoteItems = []
+        } catch let WebDAVError.serverError(statusCode, _) where statusCode == 409 {
             remoteItems = []
         }
         let localItems = books.map(WebDAVBookProgress.init(from:))
@@ -184,7 +215,7 @@ private extension BackupToWebDAVUseCase {
         localBooks: [Book],
         options: WebDAVSyncOptions,
         remoteBundle: WebDAVBackupBundle?,
-        uploadedEntries: [WebDAVBookFileEntry]) async throws -> WebDAVBackupBundle {
+        bookFileEntries: [WebDAVBookFileEntry]) async throws -> WebDAVBackupBundle {
         let books = options.syncProgress ? localBooks : (remoteBundle?.books ?? [])
         let readRecords = options.syncProgress
             ? readRecordStore.allRecordsSorted()
@@ -210,9 +241,9 @@ private extension BackupToWebDAVUseCase {
             : remoteBundle?.readerConfigJson
 
         let bookFiles = options.syncBookFiles
-            ? mergeBookFileEntries(uploaded: uploadedEntries, existing: remoteBundle?.bookFiles)
+            ? mergeBookFileEntries(uploaded: bookFileEntries, existing: remoteBundle?.bookFiles)
             : remoteBundle?.bookFiles
-        let appVersion = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.4.2"
+        let appVersion = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.4.3"
 
         return WebDAVBackupBundle(
             version: 2,
@@ -243,55 +274,133 @@ private extension BackupToWebDAVUseCase {
 
     func uploadBookArchives(
         books: [Book],
-        config: WebDAVConfig) async throws -> (entries: [WebDAVBookFileEntry], uploadedBytes: Int) {
-        guard let cacheRepo = bookCacheRepository else { return ([], 0) }
+        existingEntries: [WebDAVBookFileEntry]?,
+        config: WebDAVConfig) async throws -> ArchiveUploadOutcome {
+        let emptyOutcome = ArchiveUploadOutcome(
+            entriesForBundle: [],
+            uploadedCount: 0,
+            skippedUnchangedCount: 0,
+            uploadedBytes: 0)
+        guard let cacheRepo = bookCacheRepository else {
+            return emptyOutcome
+        }
         let localBooks = books.filter { WebDAVSyncHelper.isLocalImportedBook($0) }
-        guard !localBooks.isEmpty else { return ([], 0) }
+        guard !localBooks.isEmpty else {
+            return emptyOutcome
+        }
 
         try await webDAVClient.createDirectoryIfNeeded(subdirectories: ["books"], config: config)
+        let existingByFile = Dictionary(
+            (existingEntries ?? []).map { ($0.archiveFileName, $0) },
+            uniquingKeysWith: { _, latest in latest })
 
         var entries: [WebDAVBookFileEntry] = []
+        var uploadedCount = 0
+        var skippedUnchanged = 0
         var totalBytes = 0
 
         for book in localBooks {
-            let chapters = try await bookRepository.getChapters(for: book.bookUrl)
-            let archivedContents = collectArchivedChapters(
-                bookUrl: book.bookUrl,
-                chapters: chapters,
-                cacheRepo: cacheRepo)
-            guard !archivedContents.isEmpty else { continue }
-
-            let cover = WebDAVSyncHelper.loadLocalCoverData(from: book.coverUrl)
-            let archive = WebDAVLocalBookArchive(
+            try Task.checkCancellation()
+            if let itemResult = try await processLocalBookArchive(
                 book: book,
-                chapters: chapters,
-                chapterContents: archivedContents,
-                coverImageData: cover?.data,
-                coverFileExtension: cover?.ext)
-            let compressed = try archive.compressedData()
-            let fileName = WebDAVSyncHelper.archiveFileName(
-                name: book.name,
-                author: book.author,
-                bookUrl: book.bookUrl)
-
-            try await webDAVClient.upload(
-                data: compressed,
-                subdirectories: ["books"],
-                filename: fileName,
-                contentType: "application/octet-stream",
-                config: config,
-                ensureDirectory: false)
-
-            totalBytes += compressed.count
-            entries.append(WebDAVBookFileEntry(
-                bookUrl: book.bookUrl,
-                name: book.name,
-                author: book.author,
-                archiveFileName: fileName,
-                chapterCount: chapters.count,
-                updatedAt: Int64(Date().timeIntervalSince1970 * 1000)))
+                cacheRepo: cacheRepo,
+                existingByFile: existingByFile,
+                config: config) {
+                entries.append(itemResult.entry)
+                if itemResult.uploadedBytes > 0 {
+                    totalBytes += itemResult.uploadedBytes
+                    uploadedCount += 1
+                } else {
+                    skippedUnchanged += 1
+                }
+            }
         }
-        return (entries, totalBytes)
+        return ArchiveUploadOutcome(
+            entriesForBundle: entries,
+            uploadedCount: uploadedCount,
+            skippedUnchangedCount: skippedUnchanged,
+            uploadedBytes: totalBytes)
+    }
+
+    func processLocalBookArchive(
+        book: Book,
+        cacheRepo: BookCacheRepository,
+        existingByFile: [String: WebDAVBookFileEntry],
+        config: WebDAVConfig) async throws -> (entry: WebDAVBookFileEntry, uploadedBytes: Int)? {
+        let chapters = try await bookRepository.getChapters(for: book.bookUrl)
+        let archivedContents = collectArchivedChapters(
+            bookUrl: book.bookUrl,
+            chapters: chapters,
+            cacheRepo: cacheRepo)
+        guard !archivedContents.isEmpty else { return nil }
+
+        let cover = WebDAVSyncHelper.loadLocalCoverData(from: book.coverUrl)
+        let fileName = WebDAVSyncHelper.archiveFileName(
+            name: book.name,
+            author: book.author,
+            bookUrl: book.bookUrl)
+        let contentHash = computeArchiveFingerprint(
+            book: book,
+            chapters: chapters,
+            archivedContents: archivedContents,
+            coverData: cover?.data,
+            coverExtension: cover?.ext)
+
+        if let existingEntry = existingByFile[fileName],
+           existingEntry.contentHash == contentHash,
+           existingEntry.chapterCount == chapters.count {
+            return (existingEntry, 0)
+        }
+
+        let compressed = try WebDAVLocalBookArchive(
+            book: book,
+            chapters: chapters,
+            chapterContents: archivedContents,
+            coverImageData: cover?.data,
+            coverFileExtension: cover?.ext).compressedData()
+        try await webDAVClient.upload(
+            data: compressed,
+            subdirectories: ["books"],
+            filename: fileName,
+            contentType: "application/octet-stream",
+            config: config,
+            ensureDirectory: false)
+
+        let entry = WebDAVBookFileEntry(
+            bookUrl: book.bookUrl,
+            name: book.name,
+            author: book.author,
+            archiveFileName: fileName,
+            chapterCount: chapters.count,
+            updatedAt: Int64(Date().timeIntervalSince1970 * 1000),
+            contentHash: contentHash)
+        return (entry, compressed.count)
+    }
+
+    func computeArchiveFingerprint(
+        book: Book,
+        chapters: [Chapter],
+        archivedContents: [WebDAVArchivedChapter],
+        coverData: Data?,
+        coverExtension: String?) -> String {
+        var hasher = SHA256()
+        for field in [book.name, book.author, book.intro ?? "", coverExtension ?? ""] {
+            hasher.update(data: Data(field.utf8))
+            hasher.update(data: Data([0x00]))
+        }
+        if let coverData {
+            hasher.update(data: coverData)
+        }
+        hasher.update(data: Data([0x01]))
+        for chapter in chapters {
+            hasher.update(data: Data("\(chapter.index):\(chapter.title)\n".utf8))
+        }
+        hasher.update(data: Data([0x02]))
+        for item in archivedContents {
+            hasher.update(data: Data("\(item.index):\(item.content.utf8.count):".utf8))
+            hasher.update(data: Data(item.content.utf8))
+        }
+        return hasher.finalize().prefix(16).map { String(format: "%02x", $0) }.joined()
     }
 
     func collectArchivedChapters(
@@ -317,19 +426,26 @@ private extension BackupToWebDAVUseCase {
         bundle: WebDAVBackupBundle,
         options: WebDAVSyncOptions,
         jsonSize: Int,
-        archiveBytes: Int,
-        uploadedBookFileCount: Int) -> WebDAVBackupSummary {
+        archiveOutcome: ArchiveUploadOutcome) -> WebDAVBackupSummary {
         let totalRuleCount = options.syncRules
             ? bundle.replaceRules.count + (bundle.txtTocRules?.count ?? 0)
             : 0
         return WebDAVBackupSummary(
             bookCount: options.syncProgress ? bundle.books.count : 0,
-            dataSizeBytes: jsonSize + archiveBytes,
+            dataSizeBytes: jsonSize + archiveOutcome.uploadedBytes,
             backupDate: bundle.backupTime,
             ruleCount: totalRuleCount,
             bookmarkCount: options.syncProgress ? (bundle.bookmarks?.count ?? 0) : 0,
-            bookFileCount: uploadedBookFileCount)
+            bookFileCount: archiveOutcome.uploadedCount,
+            skippedBookCount: archiveOutcome.skippedUnchangedCount)
     }
+}
+
+private struct ArchiveUploadOutcome {
+    let entriesForBundle: [WebDAVBookFileEntry]
+    let uploadedCount: Int
+    let skippedUnchangedCount: Int
+    let uploadedBytes: Int
 }
 
 /// 备份与恢复摘要信息

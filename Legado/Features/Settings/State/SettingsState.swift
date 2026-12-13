@@ -45,4 +45,12 @@ public struct SettingsState: ViewState, Equatable, Sendable {
     public var formattedCacheSize: String {
         ByteCountFormatter.string(fromByteCount: cacheSizeBytes, countStyle: .file)
     }
+
+    public var isWebDAVConfigured: Bool {
+        WebDAVConfigStore.isEffectivelyConfigured(webDAVConfig)
+    }
+
+    public var formattedTodayReadDuration: String {
+        ReadRecordStore.formatDuration(todayReadSeconds)
+    }
 }

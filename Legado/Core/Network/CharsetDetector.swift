@@ -21,48 +21,55 @@ public enum CharsetDetector {
     public static func decode(data: Data, response: HTTPURLResponse? = nil) -> String {
         guard !data.isEmpty else { return "" }
 
-        // 1. 优先读取 HTTP Header 声明的 charset
-        if let response,
-           let textEncodingName = response.textEncodingName?.lowercased(),
-           let encoding = stringEncoding(from: textEncodingName),
-           let decoded = String(data: data, encoding: encoding) {
-            return decoded.trimmingLeadingBOM()
+        if let headerDecoded = decodeFromHTTPHeader(data: data, response: response) {
+            return headerDecoded
         }
-
-        // 2. 尝试从前 1024 字节嗅探 HTML <meta charset="...">
         if let metaDecoded = decodeFromMetaCharset(data: data) {
             return metaDecoded.trimmingLeadingBOM()
         }
-
-        // 3. 检测 BOM (UTF-8 / UTF-16 LE / UTF-16 BE)
         if let bomDecoded = decodeWithBOM(data: data) {
             return bomDecoded
         }
-
-        // 4. 检测无 BOM 的 UTF-16 LE / BE（通过奇偶字节空字节分布识别）
         if let utf16NoBOM = decodeUTF16WithoutBOMIfLikely(data: data) {
             return utf16NoBOM
         }
+        if let strictDecoded = decodeWithStrictEncodings(data: data) {
+            return strictDecoded
+        }
+        if let lossy = decodeWithSuggestedEncodings(data: data) {
+            return lossy
+        }
+        return (String(data: data, encoding: .isoLatin1) ?? "").trimmingLeadingBOM()
+    }
 
-        // 5. 严格 UTF-8 优先；若因个别坏字节失败但前 64KB 基本为合法 UTF-8，则容错保留 UTF-8（避免误判为 GBK 乱码）
+    private static func decodeFromHTTPHeader(data: Data, response: HTTPURLResponse?) -> String? {
+        guard let response,
+              let textEncodingName = response.textEncodingName?.lowercased(),
+              let encoding = stringEncoding(from: textEncodingName),
+              let decoded = String(data: data, encoding: encoding) else {
+            return nil
+        }
+        return decoded.trimmingLeadingBOM()
+    }
+
+    private static func decodeWithStrictEncodings(data: Data) -> String? {
         if let utf8String = String(data: data, encoding: .utf8) {
             return utf8String.trimmingLeadingBOM()
         }
         if isLikelyUTF8Sample(data) {
-            return String(decoding: data, as: UTF8.self).trimmingLeadingBOM()
+            return decodeLossyUTF8(data).trimmingLeadingBOM()
         }
-
-        // 6. 严格 GB18030 / Big5
         if let gbkString = String(data: data, encoding: gbkEncoding) {
             return gbkString.trimmingLeadingBOM()
         }
         if let big5String = String(data: data, encoding: big5Encoding) {
             return big5String.trimmingLeadingBOM()
         }
+        return nil
+    }
 
-        // 7. 坏字节容错自动识别（优先 GB18030 / Big5 / UTF-8）
+    private static func decodeWithSuggestedEncodings(data: Data) -> String? {
         var converted: NSString?
-        var usedLossy = ObjCBool(false)
         let options: [StringEncodingDetectionOptionsKey: Any] = [
             .allowLossyKey: true,
             .suggestedEncodingsKey: [
@@ -77,13 +84,30 @@ public enum CharsetDetector {
             for: data,
             encodingOptions: options,
             convertedString: &converted,
-            usedLossyConversion: &usedLossy)
-        if let lossy = converted as String?, !lossy.isEmpty {
-            return lossy.trimmingLeadingBOM()
+            usedLossyConversion: nil)
+        guard let lossy = converted as String?, !lossy.isEmpty else {
+            return nil
         }
+        return lossy.trimmingLeadingBOM()
+    }
 
-        // 8. 兜底 ISO Latin 1
-        return (String(data: data, encoding: .isoLatin1) ?? "").trimmingLeadingBOM()
+    private static func decodeLossyUTF8(_ data: Data) -> String {
+        var result = ""
+        result.reserveCapacity(data.count)
+        var iterator = data.makeIterator()
+        var decoder = UTF8()
+        while true {
+            switch decoder.decode(&iterator) {
+            case let .scalarValue(scalar):
+                result.unicodeScalars.append(scalar)
+
+            case .emptyInput:
+                return result
+
+            case .error:
+                result.append("\u{FFFD}")
+            }
+        }
     }
 
     /// 根据编码名称字符串获取 String.Encoding
@@ -110,15 +134,18 @@ public enum CharsetDetector {
     public static func percentEncode(string: String, encoding: String.Encoding) -> String {
         guard let data = string.data(using: encoding) else { return string }
         return data.map { byte -> String in
-            if (byte >= 0x41 && byte <= 0x5A) ||
-                (byte >= 0x61 && byte <= 0x7A) ||
-                (byte >= 0x30 && byte <= 0x39) ||
-                byte == 0x2D || byte == 0x5F || byte == 0x2E || byte == 0x7E {
-                return String(UnicodeScalar(byte))
-            } else {
-                return String(format: "%%%02X", byte)
-            }
+            isUnreservedURLByte(byte) ? String(UnicodeScalar(byte)) : String(format: "%%%02X", byte)
         }.joined()
+    }
+
+    private static func isUnreservedURLByte(_ byte: UInt8) -> Bool {
+        switch byte {
+        case 0x41 ... 0x5A, 0x61 ... 0x7A, 0x30 ... 0x39, 0x2D, 0x5F, 0x2E, 0x7E:
+            return true
+
+        default:
+            return false
+        }
     }
 
     /// GBK / GB2312 百分号编码
@@ -128,9 +155,14 @@ public enum CharsetDetector {
 
     private static func decodeFromMetaCharset(data: Data) -> String? {
         let prefixData = data.prefix(min(data.count, 1024))
-        let asciiPrefix = String(decoding: prefixData, as: UTF8.self).lowercased()
-        let gbkMarkers = ["charset=gbk", "charset=\"gbk\"", "charset=gb2312", "charset=\"gb2312\"",
-                          "charset=gb18030", "charset=\"gb18030\""]
+        guard let asciiPrefix = String(data: prefixData, encoding: .isoLatin1)?.lowercased() else {
+            return nil
+        }
+        let gbkMarkers = [
+            "charset=gbk", "charset=\"gbk\"",
+            "charset=gb2312", "charset=\"gb2312\"",
+            "charset=gb18030", "charset=\"gb18030\"",
+        ]
         if gbkMarkers.contains(where: { asciiPrefix.contains($0) }) {
             return String(data: data, encoding: gbkEncoding)
         }
@@ -177,30 +209,18 @@ public enum CharsetDetector {
         var validMultibyte = 0
         var invalidBytes = 0
         while index < sample.count {
-            let b0 = sample[index]
-            if b0 < 0x80 {
+            let leadByte = sample[index]
+            if leadByte < 0x80 {
                 index += 1
                 continue
             }
-            let seqLen: Int
-            if (b0 & 0xE0) == 0xC0, b0 >= 0xC2 {
-                seqLen = 2
-            } else if (b0 & 0xF0) == 0xE0 {
-                seqLen = 3
-            } else if (b0 & 0xF8) == 0xF0, b0 <= 0xF4 {
-                seqLen = 4
-            } else {
+            guard let seqLen = utf8SequenceLength(for: leadByte) else {
                 invalidBytes += 1
                 index += 1
                 continue
             }
             guard index + seqLen <= sample.count else { break }
-            var ok = true
-            for offset in 1 ..< seqLen where (sample[index + offset] & 0xC0) != 0x80 {
-                ok = false
-                break
-            }
-            if ok {
+            if hasValidUTF8Continuations(in: sample, start: index, length: seqLen) {
                 validMultibyte += 1
                 index += seqLen
             } else {
@@ -209,6 +229,26 @@ public enum CharsetDetector {
             }
         }
         return validMultibyte >= 8 && invalidBytes * 10 <= validMultibyte
+    }
+
+    private static func utf8SequenceLength(for leadByte: UInt8) -> Int? {
+        if (leadByte & 0xE0) == 0xC0, leadByte >= 0xC2 {
+            return 2
+        }
+        if (leadByte & 0xF0) == 0xE0 {
+            return 3
+        }
+        if (leadByte & 0xF8) == 0xF0, leadByte <= 0xF4 {
+            return 4
+        }
+        return nil
+    }
+
+    private static func hasValidUTF8Continuations(in sample: [UInt8], start: Int, length: Int) -> Bool {
+        for offset in 1 ..< length where (sample[start + offset] & 0xC0) != 0x80 {
+            return false
+        }
+        return true
     }
 }
 

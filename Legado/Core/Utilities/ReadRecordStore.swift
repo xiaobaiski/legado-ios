@@ -11,7 +11,9 @@ public final class ReadRecordStore: @unchecked Sendable {
 
     private let storageUrl: URL
     private let lock = NSLock()
+    private let ioQueue = DispatchQueue(label: "io.github.theliser.legado.readRecordIO", qos: .utility)
     private var cachedPayload: StoragePayload?
+    private var writeGeneration: UInt64 = 0
 
     public init(storageUrl: URL? = nil) {
         if let storageUrl {
@@ -31,8 +33,6 @@ public final class ReadRecordStore: @unchecked Sendable {
         date: Date = Date()) {
         guard durationSeconds >= 2, !bookName.isEmpty else { return }
         lock.lock()
-        defer { lock.unlock() }
-
         var payload = loadPayloadUnlocked()
         let key = "\(bookName)_\(bookAuthor)"
         if let idx = payload.records.firstIndex(where: { $0.id == key }) {
@@ -60,7 +60,9 @@ public final class ReadRecordStore: @unchecked Sendable {
         } else {
             payload.dailySeconds[Self.dayKey(for: date), default: 0] += durationSeconds
         }
-        savePayloadUnlocked(payload)
+        let generation = updateCachedPayloadUnlocked(payload)
+        lock.unlock()
+        schedulePersist(payload, generation: generation)
     }
 
     public func allRecordsSorted() -> [ReadRecord] {
@@ -82,17 +84,17 @@ public final class ReadRecordStore: @unchecked Sendable {
     }
 
     public func clearAll() {
+        let empty = StoragePayload(records: [], dailySeconds: [:])
         lock.lock()
-        defer { lock.unlock() }
-        savePayloadUnlocked(StoragePayload(records: [], dailySeconds: [:]))
+        let generation = updateCachedPayloadUnlocked(empty)
+        lock.unlock()
+        schedulePersist(empty, generation: generation)
     }
 
     /// 合并远端备份的阅读时长记录（按书名+作者取较大累计值，不丢失已有记录）
     public func mergeRecords(_ incoming: [ReadRecord]) {
         guard !incoming.isEmpty else { return }
         lock.lock()
-        defer { lock.unlock() }
-
         var payload = loadPayloadUnlocked()
         for remote in incoming {
             if let idx = payload.records.firstIndex(where: { $0.id == remote.id }) {
@@ -109,7 +111,9 @@ public final class ReadRecordStore: @unchecked Sendable {
                 payload.records.append(remote)
             }
         }
-        savePayloadUnlocked(payload)
+        let generation = updateCachedPayloadUnlocked(payload)
+        lock.unlock()
+        schedulePersist(payload, generation: generation)
     }
 
     public static func formatDuration(_ seconds: TimeInterval) -> String {
@@ -141,13 +145,28 @@ public final class ReadRecordStore: @unchecked Sendable {
         return loaded
     }
 
-    private func savePayloadUnlocked(_ payload: StoragePayload) {
+    private func updateCachedPayloadUnlocked(_ payload: StoragePayload) -> UInt64 {
         cachedPayload = payload
-        let parent = storageUrl.deletingLastPathComponent()
-        try? FileManager.default.createDirectory(at: parent, withIntermediateDirectories: true)
-        if let data = try? JSONEncoder().encode(payload) {
-            try? data.write(to: storageUrl, options: .atomic)
+        writeGeneration &+= 1
+        return writeGeneration
+    }
+
+    private func schedulePersist(_ payload: StoragePayload, generation: UInt64) {
+        let targetUrl = storageUrl
+        ioQueue.async { [weak self] in
+            guard let self, self.isLatestWriteGeneration(generation) else { return }
+            let parent = targetUrl.deletingLastPathComponent()
+            try? FileManager.default.createDirectory(at: parent, withIntermediateDirectories: true)
+            if let data = try? JSONEncoder().encode(payload) {
+                try? data.write(to: targetUrl, options: .atomic)
+            }
         }
+    }
+
+    private func isLatestWriteGeneration(_ generation: UInt64) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return generation == writeGeneration
     }
 
     private static func dayKey(for date: Date) -> String {

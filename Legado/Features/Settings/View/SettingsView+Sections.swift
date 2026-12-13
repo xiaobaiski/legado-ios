@@ -11,7 +11,7 @@ extension SettingsView {
                 HStack {
                     Label("阅读统计与时长记录", systemImage: "chart.bar.xaxis")
                     Spacer()
-                    Text("今日 \(ReadRecordStore.formatDuration(viewModel.state.todayReadSeconds))")
+                    Text("今日 \(viewModel.state.formattedTodayReadDuration)")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }
@@ -176,7 +176,7 @@ extension SettingsView {
                         .buttonStyle(.plain)
 
                         Button(role: .destructive) {
-                            viewModel.send(.deleteLocalFont(font))
+                            fontPendingDeletion = font
                         } label: {
                             Image(systemName: "trash")
                                 .font(.caption)
@@ -223,7 +223,7 @@ extension SettingsView {
             HStack {
                 Text("版本")
                 Spacer()
-                let version = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.4.2"
+                let version = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.4.3"
                 Text("\(version) (iOS 18+ 纯净阅读版)")
                     .foregroundStyle(.secondary)
             }

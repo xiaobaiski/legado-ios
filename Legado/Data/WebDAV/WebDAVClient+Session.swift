@@ -54,8 +54,8 @@ final class WebDAVSessionPool: @unchecked Sendable {
         }
 
         let configuration = URLSessionConfiguration.ephemeral
-        configuration.timeoutIntervalForRequest = 25
-        configuration.timeoutIntervalForResource = 120
+        configuration.timeoutIntervalForRequest = 60
+        configuration.timeoutIntervalForResource = 300
         let delegate = WebDAVSessionDelegate(config: config)
         let newSession = URLSession(configuration: configuration, delegate: delegate, delegateQueue: nil)
 
@@ -72,19 +72,31 @@ final class WebDAVSessionPool: @unchecked Sendable {
     }
 
     private static func cacheKey(for config: WebDAVConfig) -> String {
+        let host = normalizedHost(from: config.serverUrl) ?? ""
         let credDigest = SHA256.hash(data: Data("\(config.trimmedUsername):\(config.password)".utf8))
             .prefix(12)
             .map { String(format: "%02x", $0) }
             .joined()
-        return "\(config.allowInsecureCertificate ? 1 : 0)|\(credDigest)"
+        return "\(config.allowInsecureCertificate ? 1 : 0)|\(host)|\(credDigest)"
+    }
+
+    static func normalizedHost(from serverUrl: String) -> String? {
+        WebDAVClient.normalizeBaseUrl(serverUrl)?
+            .host?
+            .lowercased()
+            .trimmingCharacters(in: CharacterSet(charactersIn: "[]"))
     }
 }
 
 private final class WebDAVSessionDelegate: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
     private let config: WebDAVConfig
+    private let allowedInsecureHost: String?
 
     init(config: WebDAVConfig) {
         self.config = config
+        self.allowedInsecureHost = config.allowInsecureCertificate
+            ? WebDAVSessionPool.normalizedHost(from: config.serverUrl)
+            : nil
     }
 
     func urlSession(
@@ -128,7 +140,12 @@ private final class WebDAVSessionDelegate: NSObject, URLSessionTaskDelegate, @un
         async -> (URLSession.AuthChallengeDisposition, URLCredential?) {
         let method = challenge.protectionSpace.authenticationMethod
         if method == NSURLAuthenticationMethodServerTrust {
+            let challengeHost = challenge.protectionSpace.host
+                .lowercased()
+                .trimmingCharacters(in: CharacterSet(charactersIn: "[]"))
             if config.allowInsecureCertificate,
+               let allowedInsecureHost,
+               challengeHost == allowedInsecureHost,
                let serverTrust = challenge.protectionSpace.serverTrust {
                 return (.useCredential, URLCredential(trust: serverTrust))
             }

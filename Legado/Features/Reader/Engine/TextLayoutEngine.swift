@@ -106,19 +106,19 @@ public final class TextLayoutEngine: Sendable {
         config: ReaderConfig,
         bookName: String? = nil,
         bookOrigin: String? = nil) -> PaginatedFullText {
-        let displayTitle = PurifyContentUseCase.shared.purifyTitle(
+        let purifiedTitle = PurifyContentUseCase.shared.purifyTitle(
             chapterTitle,
             bookName: bookName,
             sourceUrl: bookOrigin,
             enableReplace: config.enableReplaceRule)
+        let displayTitle = config.chineseConversion.convert(purifiedTitle)
         let normalized = normalizeContent(
             content,
             chapterTitle: chapterTitle,
             bookName: bookName,
             bookOrigin: bookOrigin,
             config: config)
-        let convertedTitle = config.chineseConversion.convert(displayTitle)
-            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let convertedTitle = displayTitle.trimmingCharacters(in: .whitespacesAndNewlines)
         let includeBodyTitle = config.titleStyle.alignment != .hidden && !convertedTitle.isEmpty
         let fullText = includeBodyTitle ? "\(convertedTitle)\n\(normalized)" : normalized
         let titlePrefixLength = includeBodyTitle ? ((convertedTitle + "\n") as NSString).length : 0
@@ -212,13 +212,23 @@ public final class TextLayoutEngine: Sendable {
                 return []
             }
             let activePath = (textPos == 0) ? firstPath : path
-            let frame = CTFramesetterCreateFrame(framesetter, CFRange(location: textPos, length: 0), activePath, nil)
-            let visibleRange = CTFrameGetVisibleStringRange(frame)
-            if visibleRange.length == 0 {
-                break
+            var frame = CTFramesetterCreateFrame(framesetter, CFRange(location: textPos, length: 0), activePath, nil)
+            var visibleRange = CTFrameGetVisibleStringRange(frame)
+            if visibleRange.length == 0, textPos == 0, request.firstPageTopOffset > 0 {
+                frame = CTFramesetterCreateFrame(framesetter, CFRange(location: textPos, length: 0), path, nil)
+                visibleRange = CTFrameGetVisibleStringRange(frame)
             }
 
-            let nsRange = NSRange(location: visibleRange.location, length: visibleRange.length)
+            let nsRange: NSRange
+            if visibleRange.length > 0 {
+                nsRange = NSRange(location: visibleRange.location, length: visibleRange.length)
+            } else {
+                // 防止单字符/段落过高导致 CTFrame 返回 0 长度而截断后文，强制至少推进一个完整字形簇
+                let fallback = nsText.rangeOfComposedCharacterSequence(at: textPos)
+                guard fallback.length > 0 else { break }
+                nsRange = fallback
+            }
+
             let pageTitlePrefix = max(0, min(request.chapterTitlePrefixLength - nsRange.location, nsRange.length))
             pages.append(ReaderPage(
                 pageIndex: pageIndex,
@@ -228,7 +238,7 @@ public final class TextLayoutEngine: Sendable {
                 contentText: nsText.substring(with: nsRange),
                 titlePrefixLength: pageTitlePrefix))
 
-            textPos += visibleRange.length
+            textPos = nsRange.location + nsRange.length
             pageIndex += 1
         }
         return pages

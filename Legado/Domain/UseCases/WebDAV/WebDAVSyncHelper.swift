@@ -162,7 +162,9 @@ enum WebDAVSyncHelper {
         _ remote: WebDAVBookProgress,
         into local: Book,
         preferRemote: Bool = false) -> Book? {
-        let localUnread = local.durChapterIndex == 0 && local.durChapterPos == 0
+        let localUnread = local.durChapterIndex == 0
+            && local.durChapterPos == 0
+            && local.durChapterTime == 0
         guard shouldAdoptRemoteProgress(
             remote,
             local: local,
@@ -171,9 +173,7 @@ enum WebDAVSyncHelper {
             return nil
         }
 
-        let targetTime: Int64 = (!localUnread && remote.durChapterTime > 0)
-            ? remote.durChapterTime
-            : max(remote.durChapterTime, local.durChapterTime)
+        let targetTime = max(remote.durChapterTime, local.durChapterTime)
         let titleChanged = (remote.durChapterTitle?.isEmpty == false)
             && local.durChapterTitle != remote.durChapterTitle
         let positionChanged = local.durChapterIndex != remote.durChapterIndex
@@ -198,13 +198,17 @@ enum WebDAVSyncHelper {
         localUnread: Bool) -> Bool {
         let remoteStarted = remote.durChapterIndex > 0 || remote.durChapterPos > 0
         let remoteHasProgress = remoteStarted || remote.durChapterTime > 0
-        let preferRemoteBlocked = !localUnread
-            && remote.durChapterTime > 0
-            && local.durChapterTime > remote.durChapterTime
-        if preferRemote && remoteHasProgress && !preferRemoteBlocked { return true }
-        if remote.durChapterTime > local.durChapterTime { return true }
-        if remote.durChapterTime == local.durChapterTime && remoteHasProgress && localUnread { return true }
-        return localUnread && remoteStarted
+        if preferRemote {
+            let localAtOrigin = local.durChapterIndex == 0 && local.durChapterPos == 0
+            let blockedByNewerLocal = !localAtOrigin
+                && remote.durChapterTime > 0
+                && local.durChapterTime > remote.durChapterTime
+            return remoteHasProgress && !blockedByNewerLocal
+        }
+        if remote.durChapterTime != local.durChapterTime {
+            return remote.durChapterTime > local.durChapterTime
+        }
+        return localUnread && remoteHasProgress
     }
 
     /// 用于轻量进度汇总文件去重合并的规范化键

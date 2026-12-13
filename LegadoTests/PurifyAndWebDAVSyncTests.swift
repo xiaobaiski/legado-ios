@@ -1837,6 +1837,173 @@ struct PurifyAndWebDAVSyncTests {
         #expect(vm.state.contentRevision > revBeforeBrightness)
         #expect(!vm.state.pages.isEmpty)
     }
+
+    @Test("Restore Preserves BookGroups With Newer Rules, Skips Unchanged Archives, and Renames Bookmark IDs")
+    @MainActor
+    func restorePreservesGroupsIncrementalBackupAndRenamedBookmarks() async throws {
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("WebDAVGroupsRename_\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let drive = MockWebDAVVirtualDrive()
+        let host = "mock-grp-bm-\(UUID().uuidString.lowercased()).local"
+        MockWebDAVURLProtocol.register(host: host) { request in
+            try drive.handle(request)
+        }
+        defer { MockWebDAVURLProtocol.unregister(host: host) }
+
+        let client = WebDAVClient(urlSession: MockWebDAVURLProtocol.makeSession())
+        let config = WebDAVConfig(serverUrl: "https://\(host)/dav/", syncOptions: .all)
+
+        let providerA = ModelContainerProvider(inMemory: true)
+        let bookRepoA = BookRepositoryImpl(modelContainer: providerA.container)
+        let bookmarkRepoA = BookmarkRepositoryImpl(modelContainer: providerA.container)
+        let groupRepoA = BookGroupRepositoryImpl(modelContainer: providerA.container)
+        let cacheRepoA = BookCacheRepositoryImpl(baseDirectory: tempDir.appendingPathComponent("cacheA"))
+
+        let bookUrl = "local://incremental-group-book"
+        let group = BookGroup(id: "grp_scifi", name: "科幻精选", order: 1)
+        try await groupRepoA.saveGroup(group)
+        try await bookRepoA.saveBook(Book(
+            bookUrl: bookUrl,
+            origin: "local",
+            originName: "本地导入",
+            name: "群星之门",
+            author: "原著作者",
+            durChapterIndex: 0,
+            durChapterPos: 12,
+            durChapterTime: 2000,
+            totalChapterNum: 1,
+            groupName: "科幻精选"))
+        let chaptersA = [Chapter(url: "\(bookUrl)/0", title: "第一章", bookUrl: bookUrl, index: 0, isCached: true)]
+        try await bookRepoA.saveChapters(chaptersA, for: bookUrl)
+        try cacheRepoA.saveChapterContent(bookUrl: bookUrl, index: 0, content: "星门开启的第一夜。")
+
+        let backupA = BackupToWebDAVUseCase(
+            bookRepository: bookRepoA,
+            bookmarkRepository: bookmarkRepoA,
+            bookCacheRepository: cacheRepoA,
+            bookGroupRepository: groupRepoA,
+            webDAVClient: client,
+            replaceRuleStore: ReplaceRuleStore(storageUrl: tempDir.appendingPathComponent("rep_a.json")),
+            txtTocRuleStore: TxtTocRuleStore(storageUrl: tempDir.appendingPathComponent("toc_a.json")),
+            readRecordStore: ReadRecordStore(storageUrl: tempDir.appendingPathComponent("rec_a.json")),
+            readerConfigExporter: { nil })
+        let firstBackup = try await backupA.execute(config: config, options: .all)
+        #expect(firstBackup.bookFileCount == 1)
+        #expect(firstBackup.skippedBookCount == 0)
+
+        let secondBackup = try await backupA.execute(config: config, options: .all)
+        #expect(secondBackup.bookFileCount == 0)
+        #expect(secondBackup.skippedBookCount == 1)
+
+        // 上传更新时间戳的 rules_sync.json，验证还原不会丢弃 legado_backup.json 中的 bookGroups
+        let newerRules = WebDAVRulesBundle(
+            updatedAt: Date().addingTimeInterval(600),
+            replaceRules: [ReplaceRule(name: "云端新规则", pattern: "广告", replacement: "")],
+            txtTocRules: [],
+            readerConfigJson: "{\"fontSize\":21}")
+        let encoder = JSONEncoder()
+        encoder.dateEncodingStrategy = .iso8601
+        try await client.upload(
+            data: try encoder.encode(newerRules),
+            filename: "rules_sync.json",
+            config: config)
+
+        let providerB = ModelContainerProvider(inMemory: true)
+        let bookRepoB = BookRepositoryImpl(modelContainer: providerB.container)
+        let bookmarkRepoB = BookmarkRepositoryImpl(modelContainer: providerB.container)
+        let groupRepoB = BookGroupRepositoryImpl(modelContainer: providerB.container)
+        let cacheRepoB = BookCacheRepositoryImpl(baseDirectory: tempDir.appendingPathComponent("cacheB"))
+        let restoreB = RestoreFromWebDAVUseCase(
+            bookRepository: bookRepoB,
+            bookmarkRepository: bookmarkRepoB,
+            bookCacheRepository: cacheRepoB,
+            bookGroupRepository: groupRepoB,
+            webDAVClient: client,
+            replaceRuleStore: ReplaceRuleStore(storageUrl: tempDir.appendingPathComponent("rep_b.json")),
+            txtTocRuleStore: TxtTocRuleStore(storageUrl: tempDir.appendingPathComponent("toc_b.json")),
+            readRecordStore: ReadRecordStore(storageUrl: tempDir.appendingPathComponent("rec_b.json")),
+            readerConfigImporter: { _ in })
+        _ = try await restoreB.execute(config: config, options: .all)
+        let restoredGroups = try await groupRepoB.getGroups()
+        #expect(restoredGroups.contains { $0.name == "科幻精选" })
+
+        // 验证书签在书籍改名更新元数据后仍可按新 ID 正常删除
+        let bookmark = Bookmark(
+            time: 1001,
+            bookName: "旧书名",
+            bookAuthor: "旧作者",
+            bookUrl: bookUrl,
+            chapterIndex: 0,
+            chapterPos: 5,
+            chapterName: "第一章",
+            bookText: "摘录片段")
+        try await bookmarkRepoB.saveBookmark(bookmark)
+        try await bookmarkRepoB.updateBookMetadata(bookUrl: bookUrl, bookName: "新书名", bookAuthor: "新作者")
+        let renamed = try await bookmarkRepoB.getBookmarks(bookUrl: bookUrl)
+        #expect(renamed.count == 1)
+        try await bookmarkRepoB.deleteBookmark(id: renamed[0].id)
+        let afterDelete = try await bookmarkRepoB.getBookmarks(bookUrl: bookUrl)
+        #expect(afterDelete.isEmpty)
+    }
+
+    @Test("ReaderViewModel Scroll Mode Preserves Sub-Page Restore Offset")
+    @MainActor
+    func readerViewModelScrollModePreservesSubPageOffset() async throws {
+        let originalConfig = ReaderConfigStore.load()
+        var scrollConfig = ReaderConfig.defaultConfig
+        scrollConfig.pageTurnMode = .scroll
+        scrollConfig.isHapticEnabled = false
+        ReaderConfigStore.save(scrollConfig)
+        defer { ReaderConfigStore.save(originalConfig) }
+
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("ReaderScrollOffset_\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let provider = ModelContainerProvider(inMemory: true)
+        let bookRepo = BookRepositoryImpl(modelContainer: provider.container)
+        let cacheRepo = BookCacheRepositoryImpl(baseDirectory: tempDir)
+        let bookUrl = "local://scroll-restore-book"
+        let body = Array(repeating: "用于测试连续滚动模式下精确页内字符偏移恢复的长正文内容。", count: 60)
+            .joined(separator: "\n")
+        let chapters = [Chapter(url: "\(bookUrl)/0", title: "第一章 滚动测试", bookUrl: bookUrl, index: 0, isCached: true)]
+        let book = Book(
+            bookUrl: bookUrl,
+            origin: "local",
+            originName: "本地书籍",
+            name: "滚动测试书",
+            author: "测试员",
+            durChapterIndex: 0,
+            durChapterPos: 260,
+            durChapterTime: 3000,
+            totalChapterNum: 1)
+        try await bookRepo.saveBook(book)
+        try await bookRepo.saveChapters(chapters, for: bookUrl)
+        try cacheRepo.saveChapterContent(bookUrl: bookUrl, index: 0, content: body)
+
+        let vm = ReaderViewModel(
+            book: book,
+            initialChapterIndex: 0,
+            initialOffset: 260,
+            getChapterContentUseCase: GetChapterContentUseCase(cacheRepository: cacheRepo),
+            getBookTocUseCase: GetBookTocUseCase(bookRepository: bookRepo),
+            bookRepository: bookRepo)
+        vm.send(.updateScreenBounds(CGRect(x: 0, y: 0, width: 393, height: 852)))
+
+        for _ in 0 ..< 200 {
+            if !vm.state.isLoading && !vm.state.pages.isEmpty {
+                break
+            }
+            try await Task.sleep(nanoseconds: 25_000_000)
+        }
+        #expect(vm.currentScrollTargetOffset == 260)
+        vm.send(.syncScrollOffset(410))
+        #expect(vm.currentScrollTargetOffset == 410)
+    }
 }
 
 private final class MockWebDAVSecretStore: WebDAVSecretStore, @unchecked Sendable {

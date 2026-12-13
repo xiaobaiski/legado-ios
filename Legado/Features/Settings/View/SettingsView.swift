@@ -9,6 +9,7 @@ public struct SettingsView: View {
     @State var isShowingClearAlert = false
     @State var isShowingFontPicker = false
     @State var isShowingFontChooser = false
+    @State var fontPendingDeletion: ImportedFont?
 
     public init(viewModel: @autoclosure @escaping () -> SettingsViewModel) {
         _viewModel = StateObject(wrappedValue: viewModel())
@@ -48,12 +49,18 @@ public struct SettingsView: View {
                         .foregroundStyle(.white)
                         .padding(.horizontal, 16)
                         .padding(.vertical, 10)
-                        .background(.ultraThinMaterial)
-                        .background(Color.black.opacity(0.65))
-                        .clipShape(Capsule())
-                        .overlay(Capsule().stroke(Color.white.opacity(0.2), lineWidth: 0.5))
+                        .background {
+                            ZStack {
+                                Rectangle().fill(.ultraThinMaterial)
+                                Color.black.opacity(0.58)
+                            }
+                        }
+                        .clipShape(Capsule(style: .continuous))
+                        .overlay(Capsule(style: .continuous).stroke(Color.white.opacity(0.22), lineWidth: 0.5))
                         .shadow(color: .black.opacity(0.15), radius: 8, y: 4)
                         .padding(.bottom, 24)
+                        .transition(.move(edge: .bottom).combined(with: .opacity))
+                        .animation(AppTheme.standardSpring, value: toastMessage)
                         .task(id: toastMessage) {
                             try? await Task.sleep(nanoseconds: 2_500_000_000)
                             if self.toastMessage == toastMessage {
@@ -70,22 +77,32 @@ public struct SettingsView: View {
             } message: {
                 Text("仅清理临时章节缓存（共 \(viewModel.state.formattedCacheSize)），不会删除已导入的本地书籍。")
             }
+            .alert(
+                "删除自定义字体",
+                isPresented: Binding(
+                    get: { fontPendingDeletion != nil },
+                    set: { if !$0 { fontPendingDeletion = nil } })) {
+                Button("取消", role: .cancel) { fontPendingDeletion = nil }
+                Button("删除", role: .destructive) {
+                    if let target = fontPendingDeletion {
+                        viewModel.send(.deleteLocalFont(target))
+                    }
+                    fontPendingDeletion = nil
+                }
+            } message: {
+                if let target = fontPendingDeletion {
+                    Text("确定删除本地字体「\(target.displayName)」吗？若当前正在使用该字体，将自动切回系统默认字体。")
+                }
+            }
             .sheet(isPresented: $isShowingFontChooser) {
                 FontPickerSheet(
                     selectedPostScriptName: viewModel.state.readerConfig.customFontName,
                     importedFonts: viewModel.state.importedFonts,
                     onSelectSystemDefault: {
-                        var updated = viewModel.state.readerConfig
-                        updated.customFontName = nil
-                        updated.customFontDisplayName = nil
-                        updated.fontFamily = .system
-                        viewModel.send(.updateReaderConfig(updated))
+                        viewModel.send(.selectSystemDefaultFont)
                     },
                     onSelectFont: { psName, displayName in
-                        var updated = viewModel.state.readerConfig
-                        updated.customFontName = psName
-                        updated.customFontDisplayName = displayName
-                        viewModel.send(.updateReaderConfig(updated))
+                        viewModel.send(.selectFont(postScriptName: psName, displayName: displayName))
                     },
                     onDeleteImportedFont: { font in
                         viewModel.send(.deleteLocalFont(font))
@@ -127,7 +144,7 @@ private extension SettingsView {
                 HStack {
                     Label("WebDAV 云备份同步", systemImage: "icloud")
                     Spacer()
-                    Text(WebDAVConfigStore.isEffectivelyConfigured(viewModel.state.webDAVConfig) ? "已配置" : "未配置")
+                    Text(viewModel.state.isWebDAVConfigured ? "已配置" : "未配置")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }

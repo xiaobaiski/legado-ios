@@ -2,15 +2,16 @@ import Foundation
 
 /// 从 WebDAV 云端还原数据用例（支持选择性还原、多设备阅读进度对齐与防幽灵书保护）
 public final class RestoreFromWebDAVUseCase: @unchecked Sendable {
-    private let bookRepository: BookRepository
-    private let bookmarkRepository: BookmarkRepository?
-    private let bookCacheRepository: BookCacheRepository?
-    private let bookGroupRepository: BookGroupRepository?
-    private let webDAVClient: WebDAVClient
-    private let replaceRuleStore: ReplaceRuleStore
-    private let txtTocRuleStore: TxtTocRuleStore
-    private let readRecordStore: ReadRecordStore
-    private let readerConfigImporter: @Sendable (String) -> Void
+    let bookRepository: BookRepository
+    let bookmarkRepository: BookmarkRepository?
+    let bookCacheRepository: BookCacheRepository?
+    let bookGroupRepository: BookGroupRepository?
+    let webDAVClient: WebDAVClient
+    let replaceRuleStore: ReplaceRuleStore
+    let txtTocRuleStore: TxtTocRuleStore
+    let readRecordStore: ReadRecordStore
+    let readerConfigImporter: @Sendable (String) -> Void
+    private let syncCoordinator: WebDAVSyncCoordinator
 
     public init(
         bookRepository: BookRepository,
@@ -21,7 +22,8 @@ public final class RestoreFromWebDAVUseCase: @unchecked Sendable {
         replaceRuleStore: ReplaceRuleStore = .shared,
         txtTocRuleStore: TxtTocRuleStore = .shared,
         readRecordStore: ReadRecordStore = .shared,
-        readerConfigImporter: @escaping @Sendable (String) -> Void = { _ = ReaderConfigStore.importJSON($0) }) {
+        readerConfigImporter: @escaping @Sendable (String) -> Void = { _ = ReaderConfigStore.importJSON($0) },
+        syncCoordinator: WebDAVSyncCoordinator = .shared) {
         self.bookRepository = bookRepository
         self.bookmarkRepository = bookmarkRepository
         self.bookCacheRepository = bookCacheRepository
@@ -31,6 +33,7 @@ public final class RestoreFromWebDAVUseCase: @unchecked Sendable {
         self.txtTocRuleStore = txtTocRuleStore
         self.readRecordStore = readRecordStore
         self.readerConfigImporter = readerConfigImporter
+        self.syncCoordinator = syncCoordinator
     }
 
     /// 执行云端还原（默认按配置选项还原）
@@ -46,50 +49,9 @@ public final class RestoreFromWebDAVUseCase: @unchecked Sendable {
             throw WebDAVError.serverError(statusCode: 400, message: "请至少选择一项需要恢复的内容")
         }
 
-        let data = try await webDAVClient.download(filename: "legado_backup.json", config: config)
-        var bundle = try decodeBundle(from: data)
-        if options.syncRules,
-           let syncedRules = await fetchRemoteRulesBundle(config: config),
-           syncedRules.updatedAt > bundle.backupTime {
-            bundle = mergeNewerRulesBundle(syncedRules, into: bundle)
+        return try await syncCoordinator.withExclusiveAccess(for: config) {
+            try await executeSerialized(config: config, options: options)
         }
-
-        var archives: [WebDAVLocalBookArchive] = []
-        var totalDownloadedBytes = data.count
-        var failedFileCount = 0
-
-        if options.syncBookFiles, let entries = bundle.bookFiles, !entries.isEmpty {
-            for entry in entries {
-                guard WebDAVSyncHelper.isSafeSingleFileName(entry.archiveFileName) else {
-                    failedFileCount += 1
-                    continue
-                }
-                do {
-                    let archiveData = try await webDAVClient.download(
-                        subdirectories: ["books"],
-                        filename: entry.archiveFileName,
-                        config: config)
-                    totalDownloadedBytes += archiveData.count
-                    archives.append(try WebDAVLocalBookArchive.decompress(from: archiveData))
-                } catch {
-                    failedFileCount += 1
-                }
-            }
-        }
-
-        let remoteProgressItems = options.syncProgress
-            ? await fetchRemoteProgressItems(config: config)
-            : []
-
-        let payload = DownloadedRestorePayload(
-            archives: archives,
-            remoteProgressItems: remoteProgressItems,
-            totalBytes: totalDownloadedBytes,
-            initialSkippedCount: failedFileCount)
-        return try await applyRestore(
-            bundle: bundle,
-            payload: payload,
-            options: options)
     }
 
     /// 从备份 JSON 二进制数据恢复至本地存储（便捷测试与本地还原入口）
@@ -102,26 +64,98 @@ public final class RestoreFromWebDAVUseCase: @unchecked Sendable {
             remoteProgressItems: [],
             totalBytes: bundleData.count,
             initialSkippedCount: 0)
-        return try await applyRestore(
+        let summary = try await applyRestore(
             bundle: bundle,
             payload: payload,
             options: options)
+        return summary
     }
 }
 
 // MARK: - Private Restore Pipeline
 
 private extension RestoreFromWebDAVUseCase {
+    func executeSerialized(
+        config: WebDAVConfig,
+        options: WebDAVSyncOptions) async throws -> WebDAVBackupSummary {
+        let data = try await webDAVClient.download(filename: "legado_backup.json", config: config)
+        var bundle = try decodeBundle(from: data)
+        var effectiveRulesUpdatedAt = bundle.backupTime
+        if options.syncRules,
+           let syncedRules = try await fetchRemoteRulesBundle(config: config),
+           syncedRules.updatedAt > bundle.backupTime {
+            bundle = mergeNewerRulesBundle(syncedRules, into: bundle)
+            effectiveRulesUpdatedAt = syncedRules.updatedAt
+        }
+
+        let downloadedArchives = options.syncBookFiles
+            ? try await downloadBookArchives(entries: bundle.bookFiles, config: config)
+            : (archives: [WebDAVLocalBookArchive](), bytes: 0, failedCount: 0)
+        let remoteProgressItems = options.syncProgress
+            ? try await fetchRemoteProgressItems(config: config)
+            : []
+
+        let payload = DownloadedRestorePayload(
+            archives: downloadedArchives.archives,
+            remoteProgressItems: remoteProgressItems,
+            totalBytes: data.count + downloadedArchives.bytes,
+            initialSkippedCount: downloadedArchives.failedCount)
+        let summary = try await applyRestore(
+            bundle: bundle,
+            payload: payload,
+            options: options)
+        await syncCoordinator.notifyDidRestore(
+            for: config,
+            options: options,
+            rulesUpdatedAt: options.syncRules ? effectiveRulesUpdatedAt : nil)
+        return summary
+    }
+
+    func downloadBookArchives(
+        entries: [WebDAVBookFileEntry]?,
+        config: WebDAVConfig) async throws -> (archives: [WebDAVLocalBookArchive], bytes: Int, failedCount: Int) {
+        guard let entries, !entries.isEmpty else { return ([], 0, 0) }
+        var archives: [WebDAVLocalBookArchive] = []
+        var totalBytes = 0
+        var failedCount = 0
+
+        for entry in entries {
+            try Task.checkCancellation()
+            guard WebDAVSyncHelper.isSafeSingleFileName(entry.archiveFileName) else {
+                failedCount += 1
+                continue
+            }
+            do {
+                let archiveData = try await webDAVClient.download(
+                    subdirectories: ["books"],
+                    filename: entry.archiveFileName,
+                    config: config)
+                totalBytes += archiveData.count
+                archives.append(try WebDAVLocalBookArchive.decompress(from: archiveData))
+            } catch {
+                if WebDAVClient.isCancellationError(error) || Task.isCancelled {
+                    throw CancellationError()
+                }
+                failedCount += 1
+            }
+        }
+        return (archives, totalBytes, failedCount)
+    }
+
     func decodeBundle(from data: Data) throws -> WebDAVBackupBundle {
         let decoder = JSONDecoder()
         decoder.dateDecodingStrategy = .iso8601
         return try decoder.decode(WebDAVBackupBundle.self, from: data)
     }
 
-    func fetchRemoteRulesBundle(config: WebDAVConfig) async -> WebDAVRulesBundle? {
-        guard let data = try? await webDAVClient.download(
-            filename: "rules_sync.json",
-            config: config) else {
+    func fetchRemoteRulesBundle(config: WebDAVConfig) async throws -> WebDAVRulesBundle? {
+        let data: Data
+        do {
+            data = try await webDAVClient.download(filename: "rules_sync.json", config: config)
+        } catch {
+            if WebDAVClient.isCancellationError(error) || Task.isCancelled {
+                throw CancellationError()
+            }
             return nil
         }
         let decoder = JSONDecoder()
@@ -140,13 +174,18 @@ private extension RestoreFromWebDAVUseCase {
             readRecords: bundle.readRecords,
             readerConfigJson: synced.readerConfigJson ?? bundle.readerConfigJson,
             bookmarks: bundle.bookmarks,
-            bookFiles: bundle.bookFiles)
+            bookFiles: bundle.bookFiles,
+            bookGroups: bundle.bookGroups)
     }
 
-    func fetchRemoteProgressItems(config: WebDAVConfig) async -> [WebDAVBookProgress] {
-        guard let progressData = try? await webDAVClient.download(
-            filename: "reading_progress.json",
-            config: config) else {
+    func fetchRemoteProgressItems(config: WebDAVConfig) async throws -> [WebDAVBookProgress] {
+        let progressData: Data
+        do {
+            progressData = try await webDAVClient.download(filename: "reading_progress.json", config: config)
+        } catch {
+            if WebDAVClient.isCancellationError(error) || Task.isCancelled {
+                throw CancellationError()
+            }
             return []
         }
         let decoder = JSONDecoder()
@@ -159,6 +198,7 @@ private extension RestoreFromWebDAVUseCase {
         payload: DownloadedRestorePayload,
         options: WebDAVSyncOptions) async throws -> WebDAVBackupSummary {
         var localBooks = try await bookRepository.getBookshelf()
+        var dirtyBookUrls = Set<String>()
         var restoredBookFileCount = 0
         var handledArchiveUrls = Set<String>()
 
@@ -167,6 +207,7 @@ private extension RestoreFromWebDAVUseCase {
                 let targetUrl = try await restoreBookArchive(
                     archive,
                     localBooks: &localBooks,
+                    dirtyBookUrls: &dirtyBookUrls,
                     applyProgress: options.syncProgress)
                 handledArchiveUrls.insert(targetUrl)
                 restoredBookFileCount += 1
@@ -182,7 +223,13 @@ private extension RestoreFromWebDAVUseCase {
                 bundle: bundle,
                 remoteProgressItems: payload.remoteProgressItems,
                 localBooks: &localBooks,
+                dirtyBookUrls: &dirtyBookUrls,
                 handledArchiveUrls: handledArchiveUrls)
+        }
+
+        let booksToSave = localBooks.filter { dirtyBookUrls.contains($0.bookUrl) }
+        if !booksToSave.isEmpty {
+            try await bookRepository.saveBooks(booksToSave)
         }
 
         let restoredRuleCount = options.syncRules ? restoreRulesAndConfig(bundle: bundle) : 0
@@ -201,6 +248,7 @@ private extension RestoreFromWebDAVUseCase {
     func restoreBookArchive(
         _ archive: WebDAVLocalBookArchive,
         localBooks: inout [Book],
+        dirtyBookUrls: inout Set<String>,
         applyProgress: Bool) async throws -> String {
         let existing = WebDAVSyncHelper.findMatchingBook(
             name: archive.book.name,
@@ -224,8 +272,8 @@ private extension RestoreFromWebDAVUseCase {
             targetBook.latestChapterTitle = archive.chapters.last?.title
         }
 
-        try await bookRepository.saveBook(targetBook)
         upsertLocalBook(targetBook, in: &localBooks)
+        dirtyBookUrls.insert(targetBook.bookUrl)
         return targetUrl
     }
 
@@ -262,8 +310,18 @@ private extension RestoreFromWebDAVUseCase {
     func writeArchivedChapters(
         _ archive: WebDAVLocalBookArchive,
         targetBookUrl: String) async throws {
+        try? bookCacheRepository?.clearBookCache(bookUrl: targetBookUrl)
+        BookCacheVersionRegistry.shared.bumpBook(bookUrl: targetBookUrl)
+
         let remappedChapters = archive.chapters.map { chapter in
             var copy = chapter
+            if copy.bookUrl != targetBookUrl {
+                if copy.url.hasPrefix(copy.bookUrl) {
+                    copy.url = targetBookUrl + copy.url.dropFirst(copy.bookUrl.count)
+                } else {
+                    copy.url = "\(targetBookUrl)/\(copy.index)"
+                }
+            }
             copy.bookUrl = targetBookUrl
             copy.isCached = true
             return copy
@@ -276,196 +334,6 @@ private extension RestoreFromWebDAVUseCase {
             try cacheRepo.saveChapterContent(bookUrl: targetBookUrl, index: item.index, content: item.content)
         }
     }
-}
-
-private extension RestoreFromWebDAVUseCase {
-    func restoreProgressAndMetadata(
-        bundle: WebDAVBackupBundle,
-        remoteProgressItems: [WebDAVBookProgress],
-        localBooks: inout [Book],
-        handledArchiveUrls: Set<String>) async throws -> ProgressRestoreResult {
-        var syncResult = try await syncRemoteBooks(
-            bundle.books,
-            localBooks: &localBooks,
-            handledArchiveUrls: handledArchiveUrls)
-
-        if !remoteProgressItems.isEmpty {
-            let appliedUrls = try await applyRealtimeProgressItems(
-                remoteProgressItems,
-                localBooks: &localBooks)
-            syncResult.syncedUrls.formUnion(appliedUrls)
-        }
-
-        if let records = bundle.readRecords, !records.isEmpty {
-            readRecordStore.mergeRecords(records)
-        }
-
-        let bookmarkCount = try await restoreBookmarks(
-            bundle.bookmarks,
-            localBooks: localBooks,
-            skippedUrls: syncResult.skippedUrls)
-
-        try await restoreBookGroups(bundle.bookGroups, books: localBooks)
-
-        return ProgressRestoreResult(
-            books: syncResult.syncedUrls.count,
-            bookmarks: bookmarkCount,
-            skipped: syncResult.skipped)
-    }
-
-    func syncRemoteBooks(
-        _ remoteBooks: [Book],
-        localBooks: inout [Book],
-        handledArchiveUrls: Set<String>) async throws -> BookSyncResult {
-        var syncedUrls = handledArchiveUrls
-        var skippedBooks = 0
-        var skippedUrls = Set<String>()
-
-        for remoteBook in remoteBooks {
-            if let existing = WebDAVSyncHelper.findMatchingBook(
-                name: remoteBook.name,
-                author: remoteBook.author,
-                bookUrl: remoteBook.bookUrl,
-                in: localBooks) {
-                let merged = WebDAVSyncHelper.mergeRemoteProgress(
-                    remote: remoteBook,
-                    into: existing,
-                    preferRemote: true)
-                try await bookRepository.saveBook(merged)
-                upsertLocalBook(merged, in: &localBooks)
-                syncedUrls.insert(merged.bookUrl)
-                continue
-            }
-            if WebDAVSyncHelper.isLocalImportedBook(remoteBook),
-               bookCacheRepository?.getCachedChapterIndices(bookUrl: remoteBook.bookUrl).isEmpty != false {
-                skippedBooks += 1
-                skippedUrls.insert(remoteBook.bookUrl)
-                continue
-            }
-
-            try await bookRepository.saveBook(remoteBook)
-            localBooks.append(remoteBook)
-            syncedUrls.insert(remoteBook.bookUrl)
-        }
-        return BookSyncResult(syncedUrls: syncedUrls, skipped: skippedBooks, skippedUrls: skippedUrls)
-    }
-
-    func applyRealtimeProgressItems(
-        _ items: [WebDAVBookProgress],
-        localBooks: inout [Book]) async throws -> Set<String> {
-        var updatedUrls = Set<String>()
-        for item in items {
-            guard let existing = WebDAVSyncHelper.findMatchingBook(
-                name: item.name,
-                author: item.author,
-                bookUrl: item.bookUrl,
-                in: localBooks),
-                  let merged = WebDAVSyncHelper.mergeProgressItem(item, into: existing, preferRemote: false) else {
-                continue
-            }
-            try await bookRepository.saveBook(merged)
-            upsertLocalBook(merged, in: &localBooks)
-            updatedUrls.insert(merged.bookUrl)
-        }
-        return updatedUrls
-    }
-
-    func upsertLocalBook(_ book: Book, in localBooks: inout [Book]) {
-        if let idx = localBooks.firstIndex(where: { $0.bookUrl == book.bookUrl }) {
-            localBooks[idx] = book
-        } else {
-            localBooks.append(book)
-        }
-    }
-
-    func restoreBookmarks(
-        _ bookmarks: [Bookmark]?,
-        localBooks: [Book],
-        skippedUrls: Set<String>) async throws -> Int {
-        guard let bookmarkRepository, let bookmarks, !bookmarks.isEmpty else { return 0 }
-        var restored = 0
-        for bookmark in bookmarks where !skippedUrls.contains(bookmark.bookUrl) {
-            let matched = WebDAVSyncHelper.findMatchingBook(
-                name: bookmark.bookName,
-                author: bookmark.bookAuthor,
-                bookUrl: bookmark.bookUrl,
-                in: localBooks)
-            guard matched != nil || !bookmark.bookUrl.hasPrefix("local://") else { continue }
-            let targetUrl = matched?.bookUrl ?? bookmark.bookUrl
-            let mapped = Bookmark(
-                time: bookmark.time,
-                bookName: bookmark.bookName,
-                bookAuthor: bookmark.bookAuthor,
-                bookUrl: targetUrl,
-                chapterIndex: bookmark.chapterIndex,
-                chapterPos: bookmark.chapterPos,
-                chapterName: bookmark.chapterName,
-                bookText: bookmark.bookText,
-                content: bookmark.content)
-            try await bookmarkRepository.saveBookmark(mapped)
-            restored += 1
-        }
-        return restored
-    }
-
-    func restoreBookGroups(_ remoteGroups: [BookGroup]?, books: [Book]) async throws {
-        guard let bookGroupRepository else { return }
-        let existing = try await bookGroupRepository.getGroups()
-        var existingNames = Set(existing.map(\.name))
-        var existingIds = Set(existing.map(\.id))
-        var nextOrder = (existing.map(\.order).max() ?? -1) + 1
-        let reservedNames: Set<String> = ["全部", "在读", "未读", "完结"]
-
-        for group in remoteGroups ?? [] {
-            let trimmed = group.name.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !trimmed.isEmpty,
-                  !reservedNames.contains(trimmed),
-                  !existingNames.contains(trimmed) else { continue }
-            let groupId = existingIds.contains(group.id) ? UUID().uuidString : group.id
-            try await bookGroupRepository.saveGroup(BookGroup(id: groupId, name: trimmed, order: nextOrder))
-            existingNames.insert(trimmed)
-            existingIds.insert(groupId)
-            nextOrder += 1
-        }
-
-        for book in books {
-            guard let rawName = book.groupName else { continue }
-            let trimmed = rawName.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !trimmed.isEmpty,
-                  !reservedNames.contains(trimmed),
-                  !existingNames.contains(trimmed) else { continue }
-            let group = BookGroup(name: trimmed, order: nextOrder)
-            try await bookGroupRepository.saveGroup(group)
-            existingNames.insert(trimmed)
-            existingIds.insert(group.id)
-            nextOrder += 1
-        }
-    }
-
-    func restoreRulesAndConfig(bundle: WebDAVBackupBundle) -> Int {
-        if !bundle.replaceRules.isEmpty {
-            replaceRuleStore.saveRules(bundle.replaceRules)
-        }
-        if let txtRules = bundle.txtTocRules, !txtRules.isEmpty {
-            txtTocRuleStore.saveRules(txtRules)
-        }
-        if let configJson = bundle.readerConfigJson, !configJson.isEmpty {
-            readerConfigImporter(configJson)
-        }
-        return bundle.replaceRules.count + (bundle.txtTocRules?.count ?? 0)
-    }
-}
-
-private struct ProgressRestoreResult {
-    let books: Int
-    let bookmarks: Int
-    let skipped: Int
-}
-
-private struct BookSyncResult {
-    var syncedUrls: Set<String>
-    let skipped: Int
-    let skippedUrls: Set<String>
 }
 
 private struct DownloadedRestorePayload {

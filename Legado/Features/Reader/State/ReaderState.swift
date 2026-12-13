@@ -21,10 +21,13 @@ public struct ReaderState: ViewState, Equatable, Sendable {
     public var importedFonts: [ImportedFont]
     public var chapterFullText: String
     public var prevChapterTailPage: ReaderPage?
+    public var prevChapterTailLeftPage: ReaderPage?
     public var prevChapterPageCount: Int
     public var nextChapterHeadPage: ReaderPage?
+    public var nextChapterSecondPage: ReaderPage?
     public var nextChapterPageCount: Int
     public var contentRevision: Int
+    public var scrollRestoreToken: Int
 
     public init(
         book: Book,
@@ -45,10 +48,13 @@ public struct ReaderState: ViewState, Equatable, Sendable {
         importedFonts: [ImportedFont] = [],
         chapterFullText: String = "",
         prevChapterTailPage: ReaderPage? = nil,
+        prevChapterTailLeftPage: ReaderPage? = nil,
         prevChapterPageCount: Int = 0,
         nextChapterHeadPage: ReaderPage? = nil,
+        nextChapterSecondPage: ReaderPage? = nil,
         nextChapterPageCount: Int = 0,
-        contentRevision: Int = 0) {
+        contentRevision: Int = 0,
+        scrollRestoreToken: Int = 0) {
         self.book = book
         self.chapters = chapters
         self.currentChapterIndex = currentChapterIndex
@@ -67,10 +73,13 @@ public struct ReaderState: ViewState, Equatable, Sendable {
         self.importedFonts = importedFonts
         self.chapterFullText = chapterFullText
         self.prevChapterTailPage = prevChapterTailPage
+        self.prevChapterTailLeftPage = prevChapterTailLeftPage
         self.prevChapterPageCount = prevChapterPageCount
         self.nextChapterHeadPage = nextChapterHeadPage
+        self.nextChapterSecondPage = nextChapterSecondPage
         self.nextChapterPageCount = nextChapterPageCount
         self.contentRevision = contentRevision
+        self.scrollRestoreToken = scrollRestoreToken
     }
 
     public var currentChapter: Chapter? {

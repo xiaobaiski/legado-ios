@@ -78,10 +78,17 @@ public final class LocalFontManager: @unchecked Sendable {
         return types
     }
 
+    private struct CachedFontEntry {
+        let fileSize: Int
+        let modificationDate: Date?
+        let fonts: [ImportedFont]
+    }
+
     private let fileManager: FileManager
     private let fontsDirectory: URL
+    private let scanLock = NSLock()
     private let registeredLock = NSLock()
-    private var registeredFontsByPath: [String: [ImportedFont]] = [:]
+    private var registeredFontsByPath: [String: CachedFontEntry] = [:]
     private var hasScannedDirectory = false
 
     public init(
@@ -106,10 +113,12 @@ public final class LocalFontManager: @unchecked Sendable {
     /// 启动时自动扫描并注册 Documents/Fonts 下全部字体文件
     @discardableResult
     public func registerAllStoredFonts() -> [ImportedFont] {
+        scanLock.lock()
+        defer { scanLock.unlock() }
         ensureFontsDirectoryExists()
         guard let urls = try? fileManager.contentsOfDirectory(
             at: fontsDirectory,
-            includingPropertiesForKeys: nil,
+            includingPropertiesForKeys: [.fileSizeKey, .contentModificationDateKey],
             options: [.skipsHiddenFiles]) else {
             return []
         }
@@ -144,7 +153,7 @@ public final class LocalFontManager: @unchecked Sendable {
     /// 零磁盘 I/O 读取内存中已缓存的导入字体列表（用于主线程首屏瞬间渲染）
     public func cachedImportedFonts() -> [ImportedFont] {
         registeredLock.lock()
-        let snapshot = registeredFontsByPath.values.flatMap { $0 }
+        let snapshot = registeredFontsByPath.values.flatMap(\.fonts)
         registeredLock.unlock()
         return snapshot.sorted { $0.displayName.localizedStandardCompare($1.displayName) == .orderedAscending }
     }
@@ -152,38 +161,27 @@ public final class LocalFontManager: @unchecked Sendable {
     /// 实时枚举当前设备真实存在的内置字体（进程内缓存，优先排布常用中文/衬线字体）
     public func listAvailableSystemFonts() -> [SystemFontOption] {
         Self.systemFontsLock.lock()
+        defer { Self.systemFontsLock.unlock() }
         if let cached = Self.cachedSystemFonts {
-            Self.systemFontsLock.unlock()
             return cached
         }
-        Self.systemFontsLock.unlock()
+        let options = buildSystemFontOptions()
+        Self.cachedSystemFonts = options
+        return options
+    }
 
+    private func buildSystemFontOptions() -> [SystemFontOption] {
         let preferredFamilies = [
-            "PingFang SC",
-            "Hiragino Sans",
-            "Heiti SC",
-            "Songti SC",
-            "Kaiti SC",
-            "STSong",
-            "STKaiti",
-            "Georgia",
-            "Baskerville",
-            "Palatino",
-            "Charter",
-            "Avenir Next",
-            "Helvetica Neue",
+            "PingFang SC", "Hiragino Sans", "Heiti SC", "Songti SC", "Kaiti SC",
+            "STSong", "STKaiti", "Georgia", "Baskerville", "Palatino",
+            "Charter", "Avenir Next", "Helvetica Neue",
         ]
-
         let allFamilyNames = UIFont.familyNames
         let installedSet = Set(allFamilyNames)
-        var orderedFamilies: [String] = []
-        var addedFamilies = Set<String>()
-        for name in preferredFamilies where installedSet.contains(name) {
-            orderedFamilies.append(name)
-            addedFamilies.insert(name)
-        }
+        var orderedFamilies = preferredFamilies.filter { installedSet.contains($0) }
+        let addedSet = Set(orderedFamilies)
         let remaining = allFamilyNames
-            .filter { !addedFamilies.contains($0) }
+            .filter { !addedSet.contains($0) }
             .sorted { $0.localizedStandardCompare($1) == .orderedAscending }
         orderedFamilies.append(contentsOf: remaining)
 
@@ -201,9 +199,6 @@ public final class LocalFontManager: @unchecked Sendable {
                 displayName: localizedFamilyLabel(family),
                 postScriptName: regularName))
         }
-        Self.systemFontsLock.lock()
-        Self.cachedSystemFonts = options
-        Self.systemFontsLock.unlock()
         return options
     }
 
@@ -237,6 +232,11 @@ public final class LocalFontManager: @unchecked Sendable {
 
     /// 导入并立即注册本地字体文件（TTF / OTF / TTC，支持 TTC/OTC 多字重集合）
     public func importFonts(from sourceUrl: URL) throws -> [ImportedFont] {
+        try importFonts(from: sourceUrl, cleanupStaging: true)
+    }
+
+    /// 批量导入字体时可通过 `cleanupStaging: false` 保留暂存目录，并在循环结束后统一清理
+    public func importFonts(from sourceUrl: URL, cleanupStaging: Bool) throws -> [ImportedFont] {
         let ext = sourceUrl.pathExtension.lowercased()
         guard Self.supportedExtensions.contains(ext) else {
             throw LocalFontImportError.unsupportedFormat(ext)
@@ -247,8 +247,8 @@ public final class LocalFontManager: @unchecked Sendable {
             if accessing {
                 sourceUrl.stopAccessingSecurityScopedResource()
             }
-            if sourceUrl.path.contains("LegadoImportStaging") {
-                try? fileManager.removeItem(at: sourceUrl.deletingLastPathComponent())
+            if cleanupStaging {
+                cleanupStagingFile(at: sourceUrl)
             }
         }
 
@@ -262,21 +262,7 @@ public final class LocalFontManager: @unchecked Sendable {
             throw LocalFontImportError.unreadableFile
         }
 
-        guard let data = try? Data(contentsOf: sourceUrl), !data.isEmpty else {
-            throw LocalFontImportError.unreadableFile
-        }
-
-        if fileManager.fileExists(atPath: destUrl.path) {
-            CTFontManagerUnregisterFontsForURL(destUrl as CFURL, .process, nil)
-            try fileManager.removeItem(at: destUrl)
-        }
-        try data.write(to: destUrl, options: .atomic)
-
-        let descriptors = extractFontDescriptors(from: destUrl)
-        guard !descriptors.isEmpty else {
-            try? fileManager.removeItem(at: destUrl)
-            throw LocalFontImportError.invalidFontFile
-        }
+        let descriptors = try copyAndReplaceFontFile(from: sourceUrl, to: destUrl)
         try registerFontProcessScope(at: destUrl)
 
         let importedList = descriptors.map { meta in
@@ -286,10 +272,21 @@ public final class LocalFontManager: @unchecked Sendable {
                 postScriptName: meta.postScriptName,
                 fileName: fileName)
         }
+        let attrs = fileAttributes(for: destUrl)
         registeredLock.lock()
-        registeredFontsByPath[destUrl.path] = importedList
+        registeredFontsByPath[destUrl.path] = CachedFontEntry(
+            fileSize: attrs.fileSize,
+            modificationDate: attrs.modificationDate,
+            fonts: importedList)
         registeredLock.unlock()
         return importedList
+    }
+
+    /// 批量清理暂存字体文件及其空暂存目录
+    public func cleanupStagingFiles(for urls: [URL]) {
+        for url in urls {
+            cleanupStagingFile(at: url)
+        }
     }
 
     /// 兼容单字体导入调用签名
@@ -305,8 +302,9 @@ public final class LocalFontManager: @unchecked Sendable {
     public func deleteFont(_ font: ImportedFont) throws -> Set<String> {
         guard let fileUrl = safeFontUrl(fileName: font.fileName) else { return [] }
         registeredLock.lock()
-        let removedFonts = registeredFontsByPath.removeValue(forKey: fileUrl.path) ?? [font]
+        let removedEntry = registeredFontsByPath.removeValue(forKey: fileUrl.path)
         registeredLock.unlock()
+        let removedFonts = removedEntry?.fonts ?? [font]
         if fileManager.fileExists(atPath: fileUrl.path) {
             CTFontManagerUnregisterFontsForURL(fileUrl as CFURL, .process, nil)
             try fileManager.removeItem(at: fileUrl)
@@ -346,14 +344,70 @@ private extension LocalFontManager {
         return candidate
     }
 
+    func copyAndReplaceFontFile(
+        from sourceUrl: URL,
+        to destUrl: URL) throws -> [(postScriptName: String, displayName: String)] {
+        let tempDir = fontsDirectory.appendingPathComponent(".staging_\(UUID().uuidString)", isDirectory: true)
+        let tempUrl = tempDir.appendingPathComponent(destUrl.lastPathComponent)
+        defer { try? fileManager.removeItem(at: tempDir) }
+
+        do {
+            try fileManager.createDirectory(at: tempDir, withIntermediateDirectories: true)
+            try fileManager.copyItem(at: sourceUrl, to: tempUrl)
+        } catch {
+            throw LocalFontImportError.unreadableFile
+        }
+
+        let attrs = fileAttributes(for: tempUrl)
+        guard attrs.fileSize > 0, attrs.fileSize <= Self.maxFontFileBytes else {
+            throw LocalFontImportError.unreadableFile
+        }
+
+        let descriptors = extractFontDescriptors(from: tempUrl)
+        guard !descriptors.isEmpty else {
+            throw LocalFontImportError.invalidFontFile
+        }
+
+        if fileManager.fileExists(atPath: destUrl.path) {
+            CTFontManagerUnregisterFontsForURL(destUrl as CFURL, .process, nil)
+            _ = try fileManager.replaceItemAt(destUrl, withItemAt: tempUrl)
+        } else {
+            try fileManager.moveItem(at: tempUrl, to: destUrl)
+        }
+        return descriptors
+    }
+
+    func cleanupStagingFile(at sourceUrl: URL) {
+        guard sourceUrl.path.contains("LegadoImportStaging") else { return }
+        try? fileManager.removeItem(at: sourceUrl)
+        let parentDir = sourceUrl.deletingLastPathComponent()
+        if parentDir.lastPathComponent != "LegadoImportStaging",
+           let remaining = try? fileManager.contentsOfDirectory(atPath: parentDir.path),
+           remaining.isEmpty {
+            try? fileManager.removeItem(at: parentDir)
+        }
+    }
+
+    func fileAttributes(for url: URL) -> (fileSize: Int, modificationDate: Date?) {
+        let values = try? url.resourceValues(forKeys: [.fileSizeKey, .contentModificationDateKey])
+        return (values?.fileSize ?? 0, values?.contentModificationDate)
+    }
+
     func registerFontFile(at url: URL) -> [ImportedFont] {
+        let attrs = fileAttributes(for: url)
         registeredLock.lock()
-        if let cached = registeredFontsByPath[url.path] {
+        let existing = registeredFontsByPath[url.path]
+        if let cached = existing,
+           cached.fileSize == attrs.fileSize,
+           cached.modificationDate == attrs.modificationDate {
             registeredLock.unlock()
-            return cached
+            return cached.fonts
         }
         registeredLock.unlock()
 
+        if existing != nil {
+            CTFontManagerUnregisterFontsForURL(url as CFURL, .process, nil)
+        }
         let metas = extractFontDescriptors(from: url)
         guard !metas.isEmpty else { return [] }
         CTFontManagerRegisterFontsForURL(url as CFURL, .process, nil)
@@ -366,17 +420,26 @@ private extension LocalFontManager {
                 fileName: fileName)
         }
         registeredLock.lock()
-        registeredFontsByPath[url.path] = fonts
+        registeredFontsByPath[url.path] = CachedFontEntry(
+            fileSize: attrs.fileSize,
+            modificationDate: attrs.modificationDate,
+            fonts: fonts)
         registeredLock.unlock()
         return fonts
     }
 
     func pruneStaleCacheEntries(keeping activePaths: Set<String>) {
+        var removedPaths: [String] = []
         registeredLock.lock()
         for cachedPath in registeredFontsByPath.keys where !activePaths.contains(cachedPath) {
             registeredFontsByPath.removeValue(forKey: cachedPath)
+            removedPaths.append(cachedPath)
         }
         registeredLock.unlock()
+
+        for stalePath in removedPaths {
+            CTFontManagerUnregisterFontsForURL(URL(fileURLWithPath: stalePath) as CFURL, .process, nil)
+        }
     }
 
     func extractFontDescriptors(from url: URL) -> [(postScriptName: String, displayName: String)] {
